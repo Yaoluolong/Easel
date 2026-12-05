@@ -551,7 +551,7 @@ export interface AccountItem {
 }
 
 export interface LoginStart {
-  mode: 'qr' | 'terminal' | 'credentials';   // credentials = 凭证式（公众号 AppID/AppSecret）
+  mode: 'qr' | 'window' | 'terminal' | 'credentials';   // credentials = 凭证式（公众号 AppID/AppSecret）
   state?: string;       // starting | qr_ready | success | expired | error | unknown
   message?: string;
   qr?: string;          // outputs 下相对路径，用 mediaUrl() 取图
@@ -596,7 +596,7 @@ export function mpLoginStatus(platform: string): Promise<LoginStatus> {
 }
 
 export interface LoginStatus {
-  mode: 'qr';
+  mode: 'qr' | 'window';
   state: string;
   message: string;
   qr: string;
@@ -711,7 +711,8 @@ export function submitPublishSms(platform: string, code: string): Promise<{ ok: 
 }
 
 export function startLogin(platform: string): Promise<LoginStart> {
-  return request<LoginStart>(`/api/login/${encodeURIComponent(platform)}?restart=true`, { method: 'POST' });
+  const restart = platform === 'heybox' ? '' : '?restart=true';
+  return request<LoginStart>(`/api/login/${encodeURIComponent(platform)}${restart}`, { method: 'POST' });
 }
 
 export function loginStatus(platform: string): Promise<LoginStatus> {

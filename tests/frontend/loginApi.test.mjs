@@ -27,3 +27,16 @@ for (const platform of ['zhihu', 'xiaohongshu', 'weixin-channels']) {
     assert.equal(calls[0].options.method, 'POST');
   });
 }
+
+test('starting Heybox follows an existing login window instead of requesting a restart', async () => {
+  const exports = {};
+  runInNewContext(outputText, {
+    exports, encodeURIComponent,
+    request: async (path, options) => {
+      assert.equal(path, '/api/login/heybox');
+      assert.equal(options.method, 'POST');
+      return { mode: 'window', state: 'window_login' };
+    },
+  });
+  assert.equal((await exports.startLogin('heybox')).mode, 'window');
+});

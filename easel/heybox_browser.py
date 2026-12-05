@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import time
 from contextlib import ExitStack, contextmanager
@@ -16,6 +17,7 @@ from easel.heybox_publish import (
 PROFILE = "HeyboxProfile"
 ORIGIN = "https://www.xiaoheihe.cn"
 CREATOR = ORIGIN + "/creator/content_management/home"
+LOGIN_HOME = ORIGIN + "/home"
 EDITOR = ORIGIN + "/creator/editor"
 IDENTITY = "/account/restore_login"
 DRAFTS = "/bbs/app/link/drafts"
@@ -68,15 +70,34 @@ def _profile():
 
 
 @contextmanager
+def _profile_lock(profile):
+    # Keep the lock beside Chromium's profile so every Easel process sees it.
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    with profile.with_suffix(".lock").open("a+b") as file:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise PlatformUnavailable("小黑盒会话正在使用，请等待登录、校验或发布完成后重试") from None
+        yield
+
+
+@contextmanager
 def _browser(*, headed=False):
     from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as playwright:
+    profile = _profile()
+    with _profile_lock(profile), sync_playwright() as playwright:
         options = {}
         if not Path(playwright.chromium.executable_path).is_file():
             options["channel"] = "chrome"
         with playwright.chromium.launch_persistent_context(
-            str(_profile()), headless=not headed, locale="zh-CN", **options,
+            str(profile), headless=not headed, locale="zh-CN", **options,
         ) as context:
             yield context.pages[0] if context.pages else context.new_page()
 
@@ -104,6 +125,8 @@ def open_session():
             page = stack.enter_context(_browser())
             payload, _ = _read_page(page, CREATOR, IDENTITY)
             account = _identity(payload)
+        except PlatformUnavailable:
+            raise
         except Exception as error:
             raise PlatformUnavailable("无法校验小黑盒账号，请检查登录、网络或浏览器是否被占用") from error
         if not account:
@@ -284,9 +307,10 @@ def _frame_policy(navigation):
 
 def login(timeout, report):
     report("starting", "正在打开小黑盒官方窗口")
-    with _browser(headed=True) as page:
-        account = {}
+    from playwright.sync_api import Error, TimeoutError
 
+    account = {}
+    with _browser(headed=True) as page:
         def observe(response):
             if _platform_response(response, IDENTITY):
                 try:
@@ -294,16 +318,50 @@ def login(timeout, report):
                 except Exception:
                     pass
 
-        page.on("response", observe)
-        page.goto(CREATOR, wait_until="domcontentloaded", timeout=25000)
-        report("window_login", "请在小黑盒官方窗口扫码登录，登录后保持窗口开启")
-        deadline = time.monotonic() + timeout
-        while not account and time.monotonic() < deadline:
-            page.wait_for_timeout(300)
+        def identity_cookies():
+            return {cookie["name"]: cookie["value"]
+                    for cookie in page.context.cookies([ORIGIN, "https://api.xiaoheihe.cn"])
+                    if cookie["name"] in {"heybox_id", "user_heybox_id", "pkey", "user_pkey"}}
+
+        page.context.on("response", observe)
+        try:
+            navigation = page.goto(LOGIN_HOME, wait_until="domcontentloaded", timeout=25000)
+            if navigation and not navigation.ok:
+                raise PlatformUnavailable(f"小黑盒官方网页加载失败（HTTP {navigation.status}）")
+            initial_cookies = identity_cookies()
+            if not account:
+                try:
+                    page.locator("button.login-btn").click(timeout=10000)
+                    page.locator(".website-login__qr-desc").wait_for(state="visible", timeout=10000)
+                except TimeoutError:
+                    if not account:
+                        raise PlatformUnavailable("无法显示小黑盒官方登录面板，请检查网络或稍后重试")
+            report("window_login", "请在小黑盒官方窗口完成登录")
+            deadline = time.monotonic() + timeout
+            next_probe = 0.0
+            while not account and time.monotonic() < deadline:
+                page.wait_for_timeout(500)
+                if account or time.monotonic() < next_probe:
+                    continue
+                if (cookies := identity_cookies()) and cookies != initial_cookies:
+                    # The login panel may update cookies without calling restore_login.
+                    probe = page.context.new_page()
+                    try:
+                        payload, _ = _read_page(probe, CREATOR, IDENTITY)
+                        account.update(_identity(payload))
+                    except TimeoutError:
+                        pass
+                    finally:
+                        probe.close()
+                    next_probe = time.monotonic() + 8
+        except Error:
+            if page.is_closed():
+                raise PlatformUnavailable("小黑盒登录窗口已关闭，请重试") from None
+            raise
     if account:
         report("success", account["name"])
     else:
-        report("expired", "等待小黑盒扫码登录超时")
+        report("expired", "等待小黑盒登录超时")
     return bool(account)
 
 
@@ -323,6 +381,9 @@ def main():
     if args.operation == "login":
         try:
             return 0 if login(args.timeout, report) else 1
+        except PlatformUnavailable as error:
+            report("error", str(error))
+            return 1
         except Exception:
             report("error", "无法打开小黑盒窗口，请检查 Chromium、网络和账号窗口占用")
             return 1

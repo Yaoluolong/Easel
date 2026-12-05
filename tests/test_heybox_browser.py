@@ -117,3 +117,43 @@ def test_write_timeout_is_uncertain_even_with_platform_error_status():
         browser._check_write({"status": "error", "msg": "服务器处理超时"})
     with pytest.raises(PlatformRejected):
         browser._check_write({"status": "error", "msg": "标题不能为空"})
+
+
+def test_login_opens_official_button_and_confirms_identity_before_reporting_success(monkeypatch):
+    from contextlib import contextmanager
+
+    page = Mock()
+    probe = Mock()
+    page.context.new_page.return_value = probe
+    page.context.cookies.side_effect = [[], [{"name": "user_pkey", "value": "mock-session"}]]
+    report = Mock()
+
+    @contextmanager
+    def browser_window(*, headed):
+        assert headed
+        yield page
+        report.assert_called_with("window_login", "请在小黑盒官方窗口完成登录")
+
+    monkeypatch.setattr(browser, "_browser", browser_window)
+    identity = Mock(return_value=(
+        {"status": "ok", "result": {"account_detail": {"userid": 47, "username": "作者"}}}, None,
+    ))
+    monkeypatch.setattr(browser, "_read_page", identity)
+
+    assert browser.login(240, report)
+    page.goto.assert_called_once_with("https://www.xiaoheihe.cn/home", wait_until="domcontentloaded", timeout=25000)
+    page.locator("button.login-btn").click.assert_called_once()
+    page.locator(".website-login__qr-desc").wait_for.assert_called_once()
+    identity.assert_called_once_with(probe, browser.CREATOR, browser.IDENTITY)
+    probe.close.assert_called_once()
+    report.assert_called_with("success", "作者")
+
+
+def test_profile_lock_rejects_concurrent_access_and_releases_for_whoami(tmp_path):
+    profile = tmp_path / browser.PROFILE
+    with browser._profile_lock(profile):
+        with pytest.raises(browser.PlatformUnavailable, match="会话正在使用"):
+            with browser._profile_lock(profile):
+                pytest.fail("a second browser must not open the same profile")
+    with browser._profile_lock(profile):
+        assert not profile.exists()

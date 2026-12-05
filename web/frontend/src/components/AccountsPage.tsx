@@ -17,6 +17,14 @@ type QRState = {
   qrTs?: number;       // 二维码文件 mtime，作 img 缓存键：码刷新一次就变，避免看到过期旧码
 };
 
+const HEYBOX = 'heybox';
+type HeyboxStatus = { state: string; message: string };
+
+function heyboxLoginActive(state?: string) {
+  return state === 'launching' || state === 'starting' || state === 'window_login' ||
+    state === 'success' || state === 'verifying';
+}
+
 const STATE_LABEL: Record<string, string> = {
   starting: '启动中…',
   qr_ready: '请扫码',
@@ -44,6 +52,10 @@ function Avatar({ url, name }: { url?: string; name: string }) {
 export default function AccountsPage() {
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [err, setErr] = useState('');
+  const [heyboxStatus, setHeyboxStatus] = useState<HeyboxStatus | null>(null);
+  const heyboxStarting = useRef(false);
+  const heyboxFlow = useRef(false);
+  const heyboxAttempt = useRef(0);
   const [qr, setQr] = useState<QRState | null>(null);
   const [qrNonce, setQrNonce] = useState(0);   // 每次登录 +1，稳定缓存 key，避免每次轮询 img 闪烁
   const [terminalMsg, setTerminalMsg] = useState('');
@@ -76,13 +88,14 @@ export default function AccountsPage() {
     const sequence = (whoamiRequests.current[platform] || 0) + 1;
     whoamiRequests.current[platform] = sequence;
     setWhoami((w) => ({ ...w, [platform]: 'loading' }));
-    accountWhoami(platform, true)
+    return accountWhoami(platform, true)
       .then((r) => {
         if (aliveRef.current && whoamiRequests.current[platform] === sequence) {
           setWhoami((w) => ({ ...w, [platform]: r }));
           setWhoamiCache(platform, r);
           setAccounts((list) => list.map((account) =>
             account.platform === platform ? { ...account, loggedIn: r.loggedIn } : account));
+          return r;
         }
       })
       .catch(() => {
@@ -98,6 +111,98 @@ export default function AccountsPage() {
       });
   }, []);
 
+  const handleHeyboxLogin = useCallback(async () => {
+    if (heyboxFlow.current) return;
+    heyboxAttempt.current += 1;
+    heyboxStarting.current = true;
+    heyboxFlow.current = true;
+    whoamiRequests.current[HEYBOX] = (whoamiRequests.current[HEYBOX] || 0) + 1;
+    setWhoamiCache(HEYBOX, null);
+    setWhoami((previous) => {
+      const updated = { ...previous };
+      delete updated[HEYBOX];
+      return updated;
+    });
+    setHeyboxStatus({ state: 'launching', message: '正在打开小黑盒官方窗口…' });
+    try {
+      const result = await startLogin(HEYBOX);
+      if (!aliveRef.current) return;
+      const state = result.state || 'starting';
+      heyboxFlow.current = heyboxLoginActive(state);
+      setHeyboxStatus({ state, message: result.message || '正在打开小黑盒官方窗口…' });
+    } catch (error) {
+      heyboxFlow.current = false;
+      if (aliveRef.current) setHeyboxStatus({
+        state: 'error', message: error instanceof Error ? error.message : '启动小黑盒登录失败',
+      });
+    } finally {
+      heyboxStarting.current = false;
+    }
+  }, []);
+
+  const heyboxState = heyboxStatus?.state;
+  useEffect(() => {
+    if (heyboxState === 'launching' || heyboxState === 'verifying') return;
+    let disposed = false;
+    let pending = false;
+    let failures = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = async () => {
+      if (disposed || pending || heyboxStarting.current) return;
+      clearTimeout(timer);
+      pending = true;
+      const attempt = heyboxAttempt.current;
+      let polling = heyboxLoginActive(heyboxState);
+      try {
+        const result = await loginStatus(HEYBOX);
+        if (disposed || heyboxAttempt.current !== attempt) return;
+        failures = 0;
+        if (result.state === 'success' && heyboxState !== 'verified') {
+          polling = false;
+          heyboxFlow.current = true;
+          setHeyboxStatus({ state: 'verifying', message: '正在校验小黑盒账号…' });
+          setWhoamiCache(HEYBOX, null);
+          const identity = await runWhoami(HEYBOX);
+          heyboxFlow.current = false;
+          if (aliveRef.current) setHeyboxStatus(identity?.loggedIn && identity.accountId
+            ? { state: 'verified', message: '小黑盒账号已验证' }
+            : { state: 'error', message: '未能确认小黑盒账号身份，请重试登录' });
+        } else if (result.state !== 'unknown' && result.state !== 'success') {
+          polling = heyboxLoginActive(result.state);
+          heyboxFlow.current = polling;
+          setHeyboxStatus({ state: result.state, message: result.message });
+        } else if (polling) {
+          polling = false;
+          heyboxFlow.current = false;
+          setHeyboxStatus({ state: 'error', message: '小黑盒登录已中断，请重试' });
+        }
+      } catch {
+        if (!disposed && heyboxAttempt.current === attempt && polling && ++failures >= 5) {
+          polling = false;
+          heyboxFlow.current = false;
+          setHeyboxStatus({ state: 'error', message: '无法读取小黑盒登录状态，请检查连接后重试' });
+        }
+      } finally {
+        pending = false;
+        if (!disposed && heyboxAttempt.current === attempt && polling) timer = setTimeout(refresh, 1000);
+      }
+    };
+    const onFocus = () => {
+      if (document.visibilityState === 'visible') void refresh();
+    };
+    if (heyboxState !== 'verified' && heyboxState !== 'error' && heyboxState !== 'expired') {
+      void refresh();
+    }
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, [heyboxState, runWhoami]);
+
   // 打开页面：拉「快」状态（读 status.json，不起浏览器），随后后台自愈——对缓存缺失/过期的
   // 浏览器平台逐个真校验（whoami），结果到了刷新 UI，并令陈旧的假阴性缓存被真值覆盖。
   const load = useCallback(() => {
@@ -107,11 +212,11 @@ export default function AccountsPage() {
         if (!aliveRef.current) return;
         setAccounts(list);
         const targets = list
-          .filter((a) => a.supported && a.backend !== 'biliup')
+          .filter((a) => a.supported && a.backend !== 'biliup' && (a.platform !== HEYBOX || !heyboxFlow.current))
           .map((a) => a.platform);
         for (const account of list) {
           const cached = getWhoamiCache()[account.platform];
-          if (cached && cached.loggedIn !== account.loggedIn) {
+          if (account.platform !== HEYBOX && cached && cached.loggedIn !== account.loggedIn) {
             setWhoamiCache(account.platform, null);
             setWhoami((previous) => {
               const updated = { ...previous };
@@ -123,6 +228,7 @@ export default function AccountsPage() {
         verifyStale(targets, {
           alive: () => aliveRef.current,
           onUpdate: (platform, r) => {
+            if (platform === HEYBOX && heyboxFlow.current) return;
             setWhoami((w) => ({ ...w, [platform]: r }));
             setAccounts((current) => current.map((account) =>
               account.platform === platform ? { ...account, loggedIn: r.loggedIn } : account));
@@ -364,6 +470,7 @@ export default function AccountsPage() {
     setLogoutBusy(a.platform);
     try {
       await logoutAccount(a.platform);
+      if (a.platform === HEYBOX) setHeyboxStatus(null);
       // 内存态立即翻未登录（同登录路径），不等 load() 回来
       setAccounts((list) => list.map((x) => x.platform === a.platform ? { ...x, loggedIn: false } : x));
       setWhoami((w) => { const n = { ...w }; delete n[a.platform]; return n; });
@@ -410,12 +517,16 @@ export default function AccountsPage() {
         {accounts.map((a) => {
           const w = whoami[a.platform];
           const info = w && w !== 'loading' ? w : null;
-          const logged = effLoggedIn(a);
+          const isHeybox = a.platform === HEYBOX;
+          const windowActive = isHeybox && heyboxLoginActive(heyboxState);
+          const windowFailed = isHeybox && (heyboxState === 'error' || heyboxState === 'expired');
+          const logged = effLoggedIn(a) && !windowActive && !windowFailed;
           return (
             <div key={a.platform} className="card account-card" style={{ opacity: a.supported ? 1 : 0.6 }}>
               <div className="account-card-head">
                 <span className="account-card-name">{a.name}</span>
-                {badge(a)}
+                {windowActive ? <span className="badge">登录处理中</span> :
+                  windowFailed ? <span className="badge">登录未完成</span> : badge(a)}
               </div>
 
               {logged && info && (
@@ -428,7 +539,12 @@ export default function AccountsPage() {
                 <div className="account-card-note">{a.note ? a.note : `后端：${a.name}`}</div>
               )}
 
-              <div style={{ display: 'flex', gap: 8, marginTop: 'auto' }}>
+              {isHeybox && (
+                <div role="status" className="account-card-note" style={{
+                  minHeight: 0, overflowWrap: 'anywhere', color: windowFailed ? 'var(--red)' : undefined,
+                }}>{heyboxState !== 'verified' || logged ? heyboxStatus?.message : ''}</div>
+              )}
+              <div className="account-card-actions">
                 {logged ? (
                   <>
                     <button className="btn btn-sm" style={{ flex: 1 }}
@@ -446,9 +562,11 @@ export default function AccountsPage() {
                   // 公众号与其它平台统一：都走扫码登录（公众号扫的是后台会话，用于发布+数据）
                   <button
                     className={`btn btn-block ${a.supported ? 'btn-primary' : ''}`}
-                    disabled={!a.supported || busy === a.platform || busy === a.platform + ':mp'}
-                    onClick={() => (a.backend === 'wechat-oa' ? handleMpLogin(a) : handleLogin(a))}>
-                    {(busy === a.platform || busy === a.platform + ':mp') ? '启动中…' : '登录'}
+                    type="button"
+                    disabled={!a.supported || windowActive || busy === a.platform || busy === a.platform + ':mp'}
+                    onClick={() => (isHeybox ? handleHeyboxLogin() : a.backend === 'wechat-oa' ? handleMpLogin(a) : handleLogin(a))}>
+                    {windowFailed ? '重试登录' : windowActive ? (heyboxState === 'success' ? STATE_LABEL.verifying : STATE_LABEL[heyboxState || ''] || '启动中…')
+                      : (busy === a.platform || busy === a.platform + ':mp') ? '启动中…' : '登录'}
                   </button>
                 )}
               </div>

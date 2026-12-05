@@ -4875,6 +4875,9 @@ def _login_status(platform: str) -> dict:
         try:
             d = json.loads(st.read_text(encoding="utf-8"))
             data = {'state': d.get('state', 'unknown'), 'message': d.get('message', '')}
+            if (platform == 'heybox' and data['state'] in ('starting', 'window_login')
+                    and time.time() - st.stat().st_mtime > LOGIN_TIMEOUT + 60):
+                data = {'state': 'expired', 'message': '等待小黑盒登录超时，请重试'}
         except Exception:
             pass
     # A runner that exits before writing its status must become an actionable error,
@@ -4929,10 +4932,11 @@ async def _start_login(platform: str, restart: bool = False):
         # 公众号不走扫码：前端应改用凭证表单提交到 /api/accounts/{platform}/credentials。
         return {'mode': 'credentials', 'configured': _wechat_has_credentials(),
                 'message': '微信公众号请填写 AppID / AppSecret'}
+    mode = 'window' if backend == 'heybox' else 'qr'
     existing = LOGIN_PROCESSES.get(platform)
     if existing is not None and existing.poll() is None:
-        if not restart:
-            return {'mode': 'qr', **_login_status(platform)}
+        if not restart or backend == 'heybox':
+            return {'mode': mode, **_login_status(platform)}
         try:
             existing.terminate()
             await asyncio.to_thread(existing.wait, timeout=8)
@@ -4989,16 +4993,25 @@ async def _start_login(platform: str, restart: bool = False):
     login_env = _proxy_env()
     login_env['PYTHONIOENCODING'] = 'utf-8'
     login_env['PYTHONUTF8'] = '1'
+    if backend == 'heybox':
+        _write_login_marker(platform, 'starting', '正在打开小黑盒官方窗口…')
     try:
         proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT), env=login_env,
                                 stdout=log_file, stderr=subprocess.STDOUT)
+    except OSError as error:
+        if backend == 'heybox':
+            message = '无法启动小黑盒浏览器进程，请检查本地运行环境'
+            _write_login_marker(platform, 'error', message)
+            raise HTTPException(503, message) from error
+        raise
     finally:
         log_file.close()
     LOGIN_PROCESSES[platform] = proc
     s = _login_status(platform)
     if s['state'] == 'unknown':
-        s.update(state='starting', message='正在启动浏览器并准备二维码…')
-    return {'mode': 'qr', **s}
+        s.update(state='starting', message=('正在打开小黑盒官方窗口…' if mode == 'window'
+                                            else '正在启动浏览器并准备二维码…'))
+    return {'mode': mode, **s}
 
 
 @app.get("/api/login/{platform}/status")
@@ -5006,14 +5019,14 @@ async def api_login_status(platform: str):
     if platform not in LOGIN_RUNNERS:
         raise HTTPException(404, '未知平台')
     s = _login_status(platform)
-    if s.get('state') == 'success':
+    if platform != 'heybox' and s.get('state') == 'success':
         # 登录刚成功 → 清掉登录前缓存的「未登录」whoami 结果，令下次 whoami 重新真校验；
         # 否则卡片会因 WHOAMI_TTL(600s) 内的旧 false 持续显示「未登录」（本次视频号问题的根因）。
         # 只清缓存、不改任何登录/检测逻辑。
         with _WHOAMI_LOCK:
             _WHOAMI_CACHE.pop(platform, None)
             _WHOAMI_FAILURES.pop(platform, None)
-    return {'mode': 'qr', **s}
+    return {'mode': 'window' if platform == 'heybox' else 'qr', **s}
 
 
 class SmsCodeRequest(BaseModel):
@@ -5170,7 +5183,8 @@ async def api_account_whoami(platform: str, force: bool = False):
         raise HTTPException(404, '未知平台')
     task = _WHOAMI_TASKS.get(platform)
     if task is None or task.done():
-        task = asyncio.create_task(_check_account_whoami(platform, force))
+        check = _check_heybox_whoami(force) if platform == 'heybox' else _check_account_whoami(platform, force)
+        task = asyncio.create_task(check)
         _WHOAMI_TASKS[platform] = task
         def finish(completed):
             if _WHOAMI_TASKS.get(platform) is completed:
@@ -5178,6 +5192,17 @@ async def api_account_whoami(platform: str, force: bool = False):
 
         task.add_done_callback(finish)
     return await asyncio.shield(task)
+
+
+async def _check_heybox_whoami(force: bool):
+    # Serialize the initial profile check with login startup. Once launched,
+    # the headed runner owns the profile until it closes and saves the session.
+    lock = _LOGIN_START_LOCKS.setdefault('heybox', asyncio.Lock())
+    async with lock:
+        process = LOGIN_PROCESSES.get('heybox')
+        if process is not None and process.poll() is None and _login_status('heybox')['state'] != 'success':
+            raise HTTPException(409, '小黑盒登录窗口正在使用会话，请在窗口完成登录')
+        return await _check_account_whoami('heybox', force)
 
 
 async def _check_account_whoami(platform: str, force: bool = False):
@@ -5304,7 +5329,7 @@ async def _check_account_whoami(platform: str, force: bool = False):
     if backend != 'biliup':
         if verified_logged_in:
             _write_login_marker(process_key, 'success', data.get('name') or '')
-        else:
+        elif backend != 'heybox' or initial_logged_in:
             try:
                 marker_path.unlink()
             except OSError:

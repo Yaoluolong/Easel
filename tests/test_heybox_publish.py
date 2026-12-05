@@ -154,16 +154,27 @@ def test_heybox_uses_easel_login_runner_and_returns_verified_id(setup, monkeypat
     monkeypatch.setattr(web, "_WHOAMI_CACHE", {})
     monkeypatch.setattr(web, "_WHOAMI_FAILURES", {})
     monkeypatch.setattr(web, "_WHOAMI_TASKS", {})
+    monkeypatch.setattr(web, "_LOGIN_START_LOCKS", {})
     process = Mock()
-    process.poll.return_value = 0
+    process.poll.return_value = None
     popen = Mock(return_value=process)
     monkeypatch.setattr(web.subprocess, "Popen", popen)
-    assert client.post("/api/login/heybox").status_code == 200
+    first = client.post("/api/login/heybox")
+    assert first.status_code == 200
+    assert first.json()["mode"] == "window"
+    assert first.json()["state"] == "starting"
+    assert client.post("/api/login/heybox?restart=true").json() == first.json()
+    popen.assert_called_once()
     assert popen.call_args.args[0][1:4] == ["-m", "easel.heybox_browser", "login"]
     runner = Mock(return_value=SimpleNamespace(
         returncode=0, stdout='{"loggedIn": true, "accountId": "47", "name": "作者"}',
     ))
     monkeypatch.setattr(web.subprocess, "run", runner)
+    assert client.get("/api/accounts/heybox/whoami?force=true").status_code == 409
+    runner.assert_not_called()
+    process.poll.return_value = 0
+    web._write_login_marker("heybox", "success")
+    assert client.get("/api/login/heybox/status").json()["state"] == "success"
     identity = client.get("/api/accounts/heybox/whoami?force=true").json()
     assert identity["accountId"] == "47"
     assert runner.call_args.args[0][1:] == ["-m", "easel.heybox_browser", "whoami"]
@@ -193,3 +204,39 @@ def test_overlapping_submissions_are_serialized(setup, transport):
     session.sync.assert_called_once()
     session.submit.assert_called_once()
     record.assert_called_once()
+
+
+def test_heybox_login_start_waits_for_inflight_identity_check(monkeypatch, tmp_path):
+    import asyncio
+
+    monkeypatch.setattr(web, "LOGIN_DIR", tmp_path)
+    monkeypatch.setattr(web, "LOGIN_PROCESSES", {})
+    monkeypatch.setattr(web, "_LOGIN_START_LOCKS", {})
+    monkeypatch.setattr(web, "_WHOAMI_CACHE", {})
+    monkeypatch.setattr(web, "_WHOAMI_FAILURES", {})
+    process = Mock()
+    process.poll.return_value = None
+    popen = Mock(return_value=process)
+    monkeypatch.setattr(web.subprocess, "Popen", popen)
+
+    async def exercise():
+        checking = asyncio.Event()
+        release = asyncio.Event()
+
+        async def check(_platform, _force):
+            checking.set()
+            await release.wait()
+            return {"loggedIn": False}
+
+        monkeypatch.setattr(web, "_check_account_whoami", check)
+        identity = asyncio.create_task(web._check_heybox_whoami(False))
+        await checking.wait()
+        launch = asyncio.create_task(web.api_login_start("heybox"))
+        await asyncio.sleep(0)
+        popen.assert_not_called()
+        release.set()
+        await identity
+        assert (await launch)["mode"] == "window"
+        popen.assert_called_once()
+
+    asyncio.run(exercise())

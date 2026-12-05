@@ -221,3 +221,146 @@ for (const handler of ['handleLogin', 'handleMpLogin']) {
     await second;
   });
 }
+
+test('the rendered Heybox button starts only the official window flow and verifies identity', async () => {
+  const { outputText: compiled } = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  });
+  let cursor = 0;
+  const slots = [];
+  const effects = [];
+  const timers = new Map();
+  const listeners = new Map();
+  const events = {
+    addEventListener(key, callback) {
+      if (!listeners.has(key)) listeners.set(key, new Set());
+      listeners.get(key).add(callback);
+    },
+    removeEventListener: (key, callback) => listeners.get(key)?.delete(callback),
+  };
+  const changed = (previous, next) => !previous || next.some((value, i) => !Object.is(value, previous[i]));
+  const react = {
+    useState(initial) {
+      const index = cursor++;
+      if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial;
+      return [slots[index], update => { slots[index] = typeof update === 'function' ? update(slots[index]) : update; }];
+    },
+    useRef(initial) {
+      const index = cursor++;
+      return slots[index] ??= { current: initial };
+    },
+    useCallback(callback, deps) {
+      const index = cursor++;
+      if (changed(slots[index]?.deps, deps)) slots[index] = { callback, deps };
+      return slots[index].callback;
+    },
+    useEffect(callback, deps) {
+      const index = cursor++;
+      if (!changed(slots[index]?.deps, deps)) return;
+      effects.push(() => {
+        slots[index]?.cleanup?.();
+        slots[index] = { deps, cleanup: callback() };
+      });
+    },
+  };
+  const element = (type, props) => ({ type, props });
+  const account = { platform: 'heybox', backend: 'heybox', name: '小黑盒', supported: true, loggedIn: false };
+  let status = { state: 'unknown', message: '' };
+  let start;
+  let attempts = 0;
+  let verified = 0;
+  const modules = {
+    react,
+    'react/jsx-runtime': { jsx: element, jsxs: element },
+    '../lib/api': {
+      fetchAccounts: async () => [account],
+      loginStatus: async () => status,
+      startLogin: platform => {
+        assert.equal(platform, 'heybox');
+        attempts += 1;
+        return new Promise((resolve, reject) => { start = { resolve, reject }; });
+      },
+      accountWhoami: async (platform, force) => {
+        assert.equal(platform, 'heybox');
+        assert.equal(force, true);
+        verified += 1;
+        return { loggedIn: true, name: '真实作者', accountId: '47', avatar: '' };
+      },
+    },
+    '../lib/whoami': { getWhoamiCache: () => ({}), setWhoamiCache() {}, verifyStale() {} },
+    './icons': { IconRefresh() {} },
+  };
+  const exports = {};
+  runInNewContext(compiled, {
+    exports, require: name => modules[name], Error,
+    window: events, document: { ...events, visibilityState: 'visible' },
+    setTimeout: callback => {
+      const id = Symbol();
+      timers.set(id, callback);
+      return id;
+    },
+    clearTimeout: id => timers.delete(id),
+  });
+  const render = () => {
+    cursor = 0;
+    const tree = exports.default();
+    effects.splice(0).forEach(effect => effect());
+    return tree;
+  };
+  function* elements(node) {
+    if (Array.isArray(node)) {
+      for (const child of node) yield* elements(child);
+    } else if (node?.props) {
+      yield node;
+      yield* elements(node.props.children);
+    }
+  }
+  const button = (tree, label) => {
+    const match = [...elements(tree)].find(({ type, props }) => type === 'button' && props.children === label);
+    assert.ok(match, label);
+    return match.props;
+  };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const noModal = tree => assert.ok(![...elements(tree)].some(({ props }) => props.className === 'overlay'));
+  render();
+  await settle();
+  assert.equal(attempts, 0);
+  const login = button(render(), '登录');
+  const first = login.onClick();
+  await login.onClick();
+  assert.equal(attempts, 1);
+  noModal(render());
+  assert.equal(button(render(), '启动中…').disabled, true);
+  start.reject(new Error('启动失败'));
+  await first;
+
+  const failed = render();
+  noModal(failed);
+  assert.ok([...elements(failed)].some(({ props }) => props.role === 'status' && props.children === '启动失败'));
+  const retry = button(failed, '重试登录').onClick();
+  status = { state: 'window_login', message: '请在小黑盒官方窗口完成登录' };
+  start.resolve({ mode: 'window', ...status });
+  await retry;
+  noModal(render());
+  await settle();
+  assert.equal(button(render(), '请在浏览器窗口登录').disabled, true);
+  assert.equal(verified, 0);
+
+  // Leaving the account page releases client polling. Returning follows the existing runner.
+  for (const slot of slots) slot?.cleanup?.();
+  slots.length = 0;
+  assert.equal(timers.size, 0);
+  render();
+  await settle();
+  assert.equal(button(render(), '请在浏览器窗口登录').disabled, true);
+  assert.equal(attempts, 2);
+  await settle();
+  status = { state: 'success', message: '' };
+  for (const listener of listeners.get('focus')) listener();
+  await settle();
+  const completed = render();
+  noModal(completed);
+  assert.equal(verified, 1);
+  assert.ok([...elements(completed)].some(({ props }) => props.children === '真实作者'));
+  assert.ok(button(completed, '校验账号'));
+});
