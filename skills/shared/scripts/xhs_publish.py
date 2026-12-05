@@ -37,6 +37,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import browser_runtime  # noqa: E402
 import login_state  # noqa: E402
 import login_qr
 import login_transport
@@ -1019,7 +1020,7 @@ def _launch(p, headed: bool, base: str | None, proxy: str | None, *, login_asset
     last: Exception | None = None
     for attempt in range(2):
         try:
-            context = p.chromium.launch_persistent_context(str(profile), **kwargs)
+            context = browser_runtime.launch_persistent_context(p.chromium, str(profile), **kwargs)
             if login_assets:
                 login_transport.install(context, "xiaohongshu")
             return context
@@ -1087,31 +1088,40 @@ def _query_safe(page, selector: str):
 
 
 def cmd_login(a) -> int:
-    """headless 友好登录：把二维码抠成 PNG 供扫码，轮询登录成功后持久化 cookie。
-    REF login.go FetchQrcodeImage/WaitForLogin。远程无桌面环境靠图片扫码，非有头窗口。"""
+    """用官方窗口或二维码登录，保存到发布和身份校验共用的 profile。"""
+    sf = getattr(a, "status_file", None)
     try:
         from playwright.sync_api import sync_playwright
     except Exception as e:
+        login_state.write_status(sf, "error", "缺少 Playwright，请安装浏览器运行依赖后重试。")
         _die(f"需要 playwright：{e}", 3)
 
     qr_out = Path(a.qr_out).expanduser() if a.qr_out else DEFAULT_QR_OUT
     timeout_s = a.timeout or 180
-    sf = getattr(a, "status_file", None)
     login_state.write_status(sf, "starting", "正在启动…")
     lock = _ProfileLock(_profile_dir(a.profile_base))
     try:
         lock.acquire(90)
     except TimeoutError:
-        login_state.write_status(sf, "error", "账号页正在校验小红书，登录目录被占用。请关闭弹窗，等 10 秒再点登录。")
+        login_state.write_status(sf, "error", "小红书浏览器会话正在使用中，请稍后重试。")
         _die("小红书登录目录正被占用（多半是后台 whoami）", 1)
 
     try:
         with sync_playwright() as p:
             try:
-                ctx = _launch(p, headed=a.headed, base=a.profile_base, proxy=_proxy(a.proxy, a.no_proxy))
+                window = getattr(a, "official_window", False)
+                launch_options = {"login_assets": False} if window else {}
+                ctx = _launch(p, headed=window or a.headed, base=a.profile_base,
+                              proxy=_proxy(a.proxy, a.no_proxy), **launch_options)
+            except browser_runtime.BrowserUnavailable as error:
+                login_state.write_status(sf, "error", str(error))
+                _die(str(error), 3)
             except Exception as e:
-                login_state.write_status(sf, "error", "浏览器没能打开。请关闭弹窗，等 10 秒再点登录，不要连点。")
+                login_state.write_status(sf, "error", "浏览器未能启动，请检查浏览器安装和会话占用后重试。")
                 _die(f"启动浏览器失败：{e}", 1)
+            if window:
+                return login_state.wait_in_official_window(
+                    ctx, CREATOR_LOGIN_URL, _creator_account, sf, timeout_s, poll_ms=5000)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             try:
                 if _creator_account(ctx) is not None:
@@ -1406,6 +1416,8 @@ def cmd_whoami(a) -> int:
                         result.update(_page_account_identity(page))
             finally:
                 ctx.close()
+    except browser_runtime.BrowserUnavailable as error:
+        result.update(error=str(error), errorCode="browser_unavailable")
     except Exception as e:  # noqa: BLE001 — whoami 永远输出 JSON，异常视作未登录
         result["error"] = str(e)
     finally:
@@ -1501,6 +1513,7 @@ def main() -> int:
     p.add_argument("--status-file", help="登录状态 JSON 输出路径（供 Web 后端轮询）")
     p.add_argument("--timeout", type=int, help="等待扫码超时秒数（默认 180）")
     p.add_argument("--headed", action="store_true", help="有头模式（本地有桌面时可窗口内扫）")
+    p.add_argument("--official-window", action="store_true", help="在官方创作平台窗口登录")
     p.set_defaults(func=cmd_login)
 
     p = sub.add_parser("plan", help="发布步骤预览（离线）")

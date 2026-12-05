@@ -229,7 +229,7 @@ def test_heybox_login_start_waits_for_inflight_identity_check(monkeypatch, tmp_p
             return {"loggedIn": False}
 
         monkeypatch.setattr(web, "_check_account_whoami", check)
-        identity = asyncio.create_task(web._check_heybox_whoami(False))
+        identity = asyncio.create_task(web._check_window_whoami("heybox", False))
         await checking.wait()
         launch = asyncio.create_task(web.api_login_start("heybox"))
         await asyncio.sleep(0)

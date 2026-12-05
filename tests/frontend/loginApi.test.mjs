@@ -14,7 +14,7 @@ const { outputText } = ts.transpileModule(start.getText(parsed), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 });
 
-for (const platform of ['zhihu', 'xiaohongshu', 'weixin-channels']) {
+for (const platform of ['zhihu', 'weixin-channels']) {
   test(`starting ${platform} requests a fresh QR runner`, async () => {
     const calls = [];
     const exports = {};
@@ -28,15 +28,17 @@ for (const platform of ['zhihu', 'xiaohongshu', 'weixin-channels']) {
   });
 }
 
-test('starting Heybox follows an existing login window instead of requesting a restart', async () => {
-  const exports = {};
-  runInNewContext(outputText, {
-    exports, encodeURIComponent,
-    request: async (path, options) => {
-      assert.equal(path, '/api/login/heybox');
-      assert.equal(options.method, 'POST');
-      return { mode: 'window', state: 'window_login' };
-    },
+for (const platform of ['heybox', 'xiaohongshu']) {
+  test(`starting ${platform} follows an existing login window`, async () => {
+    const exports = {};
+    runInNewContext(outputText, {
+      exports, encodeURIComponent,
+      request: async (path, options) => {
+        assert.equal(path, `/api/login/${platform}`);
+        assert.equal(options.method, 'POST');
+        return { mode: 'window', state: 'window_login' };
+      },
+    });
+    assert.equal((await exports.startLogin(platform)).mode, 'window');
   });
-  assert.equal((await exports.startLogin('heybox')).mode, 'window');
-});
+}

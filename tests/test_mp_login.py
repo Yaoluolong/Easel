@@ -1,6 +1,5 @@
 """公众号重复登录及异常状态回归测试，不启动真实浏览器。"""
 import ast
-import asyncio
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -99,7 +98,7 @@ class FakePage:
 
 def load_web_functions():
     tree = ast.parse((ROOT / 'web/app.py').read_text(encoding='utf-8'))
-    names = {'api_mp_login_start', '_stop_mp_login_on_shutdown'}
+    names = {'_stop_mp_login_on_shutdown'}
     nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
     for node in nodes:
         node.decorator_list = []
@@ -108,17 +107,6 @@ def load_web_functions():
     return env
 
 class MpLoginTests(unittest.TestCase):
-    def test_repeated_start_preserves_existing_session(self):
-        env = load_web_functions()
-        proc = Mock()
-        proc.poll.return_value = None
-        status = {'state': 'qr_ready', 'qr': '_login/wechat-oa-mp.png'}
-        env.update(LOGIN_RUNNERS={'wechat-oa': {'backend': 'wechat-oa'}},
-                   LOGIN_PROCESSES={'wechat-oa-mp': proc}, _mp_login_status=lambda: status)
-        # 文件目录与启动依赖未提供；复用会话不应碰触它们。
-        for _ in range(2):
-            self.assertEqual(asyncio.run(env['api_mp_login_start']('wechat-oa')), {'mode': 'qr', **status})
-
     def test_shutdown_reaps_login_process(self):
         env = load_web_functions()
         proc = Mock()

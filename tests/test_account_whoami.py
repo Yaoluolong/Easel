@@ -16,14 +16,16 @@ def account_state(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "_WHOAMI_FAILURES", {})
     monkeypatch.setattr(web, "_WHOAMI_LOCK", threading.Lock())
     monkeypatch.setattr(web, "_WHOAMI_TASKS", {})
+    monkeypatch.setattr(web, "_LOGIN_START_LOCKS", {})
     return tmp_path
 
 
 def test_whoami_does_not_start_browser_during_login(account_state, monkeypatch):
     web.LOGIN_PROCESSES["xiaohongshu"] = SimpleNamespace(poll=lambda: None)
     monkeypatch.setattr(web.subprocess, "run", lambda *args, **kwargs: pytest.fail("login owns profile"))
-    result = asyncio.run(web.api_account_whoami("xiaohongshu"))
-    assert not result["loggedIn"]
+    with pytest.raises(web.HTTPException) as error:
+        asyncio.run(web.api_account_whoami("xiaohongshu"))
+    assert error.value.status_code == 409
     assert not web._WHOAMI_CACHE
 
 
@@ -215,3 +217,20 @@ def test_incomplete_identity_does_not_stay_cached_for_ten_minutes(account_state,
     result = asyncio.run(web.api_account_whoami("xiaohongshu"))
     assert result["name"] == "Me"
     assert result["avatar"]
+
+
+@pytest.mark.parametrize(("platform", "key"), [
+    ("xiaohongshu", "xiaohongshu"),
+    ("wechat-oa", "wechat-oa-mp"),
+])
+def test_whoami_reports_browser_installation_help(account_state, monkeypatch, platform, key):
+    web._write_login_marker(key, "success")
+    monkeypatch.setattr(web.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=0, stdout=json.dumps({
+            "loggedIn": False, "errorCode": "browser_unavailable", "error": "browser missing",
+        })))
+    with pytest.raises(web.HTTPException) as error:
+        asyncio.run(web.api_account_whoami(platform, force=True))
+    assert error.value.status_code == 502
+    assert "python -m playwright install chromium" in error.value.detail
+    assert web._login_status(key)["state"] == "success"

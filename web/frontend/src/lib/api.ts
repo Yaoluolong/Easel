@@ -584,12 +584,12 @@ export function saveCredentials(
   });
 }
 
-/** 启动「公众号后台」扫码登录（数据中心取数用，独立于 AppID 凭证）。返回二维码状态。 */
+/** 启动公众号后台官方登录窗口（独立于 AppID 凭证）。 */
 export function startMpLogin(platform: string): Promise<LoginStatus> {
   return request<LoginStatus>(`/api/accounts/${encodeURIComponent(platform)}/mp-login`, { method: 'POST' });
 }
 
-/** 轮询公众号后台扫码登录状态。 */
+/** 轮询公众号后台窗口登录状态。 */
 export function mpLoginStatus(platform: string): Promise<LoginStatus> {
   return request<LoginStatus>(`/api/accounts/${encodeURIComponent(platform)}/mp-login/status`,
     { signal: AbortSignal.timeout(8000) });
@@ -711,7 +711,7 @@ export function submitPublishSms(platform: string, code: string): Promise<{ ok: 
 }
 
 export function startLogin(platform: string): Promise<LoginStart> {
-  const restart = platform === 'heybox' ? '' : '?restart=true';
+  const restart = platform === 'heybox' || platform === 'xiaohongshu' ? '' : '?restart=true';
   return request<LoginStart>(`/api/login/${encodeURIComponent(platform)}${restart}`, { method: 'POST' });
 }
 

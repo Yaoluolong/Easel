@@ -1,9 +1,10 @@
 import io
+import json
 import signal
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import segno
@@ -607,3 +608,119 @@ def test_channels_identity_wait_requires_loaded_qr_for_verified_logout(monkeypat
     else:
         with pytest.raises(RuntimeError, match="尚未就绪"):
             web_publisher._settle_channels_account(page, browser, max_ms=500)
+
+
+@pytest.mark.parametrize(("runner", "expected_url"), [
+    (xhs_publish, "https://creator.xiaohongshu.com/login"),
+    (weixin_mp_stats, "https://mp.weixin.qq.com/"),
+])
+def test_official_window_uses_platform_login_and_persists_before_success(
+        monkeypatch, tmp_path, runner, expected_url):
+    from playwright import sync_api
+
+    status_file = str(tmp_path / "login.json")
+    page = account_page("about:blank")
+    context = SimpleNamespace(pages=[page], close=Mock())
+    manager = MagicMock()
+    monkeypatch.setattr(sync_api, "sync_playwright", lambda: manager)
+    launch = Mock(return_value=context)
+    monkeypatch.setattr(runner, "_launch", launch)
+    if runner is xhs_publish:
+        monkeypatch.setattr(runner._ProfileLock, "acquire", Mock())
+        monkeypatch.setattr(runner._ProfileLock, "release", Mock())
+        monkeypatch.setattr(runner, "_creator_account", Mock(side_effect=[None, {"userId": "test"}]))
+        capture = "_capture_login_qr"
+    else:
+        capture = "_capture_qr"
+
+    monkeypatch.setattr(runner, capture, Mock(side_effect=AssertionError("QR capture is CLI-only")))
+
+    def complete_on_platform(_ms):
+        assert login_state.read_status(status_file)["state"] == "window_login"
+        page.url = "https://mp.weixin.qq.com/cgi-bin/home?token=123"
+
+    page.wait_for_timeout.side_effect = complete_on_platform
+    context.close.side_effect = lambda: (
+        login_state.read_status(status_file)["state"] == "window_login"
+        or pytest.fail("success written before saving the profile")
+    )
+    args = SimpleNamespace(official_window=True, headed=False, profile_base=str(tmp_path),
+                           proxy=None, no_proxy=True, status_file=status_file, qr_out=None, timeout=10)
+    assert runner.cmd_login(args) == 0
+    page.goto.assert_called_once_with(expected_url, wait_until="domcontentloaded", timeout=30000)
+    assert login_state.read_status(status_file)["state"] == "success"
+    assert login_state.read_status(status_file)["qr"] == ""
+    context.close.assert_called_once()
+
+
+@pytest.mark.parametrize("runner", [xhs_publish, weixin_mp_stats])
+@pytest.mark.parametrize("headed", [True, False])
+def test_missing_bundled_browser_uses_chrome_for_same_profile(tmp_path, monkeypatch, runner, headed):
+    from playwright.sync_api import Error
+
+    context = SimpleNamespace(close=Mock(), route=Mock(), on=Mock())
+    launch = Mock(side_effect=[Error("Executable doesn't exist at /missing/chromium"), context])
+    playwright = SimpleNamespace(chromium=SimpleNamespace(
+        executable_path=str(tmp_path / "missing-chromium"), launch_persistent_context=launch))
+    if runner is xhs_publish:
+        monkeypatch.setattr(runner, "_cloak_executable", lambda: None)
+        monkeypatch.setattr(runner, "_browser_channel", lambda: None)
+
+    assert runner._launch(playwright, headed, str(tmp_path), None) is context
+    first, fallback = launch.call_args_list
+    assert first.args == fallback.args == (str(tmp_path / runner.PROFILE_NAME),)
+    assert first.kwargs["headless"] is not headed
+    assert fallback.kwargs == {**first.kwargs, "channel": "chrome"}
+    context.close()
+
+
+@pytest.mark.parametrize("runner", [xhs_publish, weixin_mp_stats])
+def test_missing_browsers_reports_install_command(tmp_path, monkeypatch, capsys, runner):
+    from playwright import sync_api
+
+    manager = MagicMock()
+    missing_browsers = [
+        sync_api.Error("Executable doesn't exist at /missing/chromium"),
+        sync_api.Error("Chromium distribution 'chrome' is not found at /missing/chrome"),
+    ]
+    launch = Mock(side_effect=missing_browsers)
+    manager.__enter__.return_value = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
+    monkeypatch.setattr(sync_api, "sync_playwright", lambda: manager)
+    if runner is xhs_publish:
+        monkeypatch.setattr(runner, "_cloak_executable", lambda: None)
+        monkeypatch.setattr(runner, "_browser_channel", lambda: None)
+
+    status_file = str(tmp_path / "login.json")
+    args = SimpleNamespace(official_window=True, headed=False, profile_base=str(tmp_path),
+                           proxy=None, no_proxy=True, status_file=status_file, qr_out=None, timeout=10)
+    if runner is xhs_publish:
+        with pytest.raises(SystemExit) as error:
+            runner.cmd_login(args)
+        assert error.value.code == 3
+    else:
+        assert runner.cmd_login(args) == 1
+    status = login_state.read_status(status_file)
+    assert status["state"] == "error"
+    assert "python -m playwright install chromium" in status["message"]
+
+    launch.side_effect = missing_browsers
+    capsys.readouterr()
+    assert runner.cmd_whoami(args) == 0
+    identity = json.loads(capsys.readouterr().out)
+    assert identity["errorCode"] == "browser_unavailable"
+    assert identity["error"] == status["message"]
+
+
+def test_launch_with_existing_browser_configuration_preserves_selection():
+    from playwright.sync_api import Error
+    from xhs_publish import browser_runtime
+
+    for options in ({}, {"channel": "msedge"}, {"executable_path": "/cloak/chrome"}):
+        chromium = SimpleNamespace(launch_persistent_context=Mock())
+        browser_runtime.launch_persistent_context(chromium, "profile", **options)
+        chromium.launch_persistent_context.assert_called_once_with("profile", **options)
+
+    chromium = SimpleNamespace(launch_persistent_context=Mock(side_effect=Error("Profile in use")))
+    with pytest.raises(Error, match="Profile in use"):
+        browser_runtime.launch_persistent_context(chromium, "profile")
+    chromium.launch_persistent_context.assert_called_once_with("profile")

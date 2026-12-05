@@ -24,10 +24,14 @@ def test_login_start_returns_without_waiting_for_qr(tmp_path, monkeypatch, platf
     monkeypatch.setattr(web.asyncio, "sleep", sleep)
     start = web.api_mp_login_start if platform == "wechat-oa" else web.api_login_start
     result = asyncio.run(start(platform))
-    assert result["mode"] == "qr"
+    window = platform in ("xiaohongshu", "wechat-oa")
+    assert result["mode"] == ("window" if window else "qr")
     assert result["state"] == "starting"
     assert result["qr"] == ""
-    assert "二维码" in result["message"]
+    assert ("官方窗口" if window else "二维码") in result["message"]
+    command = launch.call_args.args[0]
+    assert ("--official-window" in command) is window
+    assert ("--qr-out" in command) is not window
     launch.assert_called_once()
     key = "wechat-oa-mp" if platform == "wechat-oa" else platform
     assert web.LOGIN_PROCESSES[key] is process
@@ -128,3 +132,46 @@ def test_mp_exited_runner_always_terminates_polling(tmp_path, monkeypatch, state
     status = web._mp_login_status()
     assert status["state"] == "error"
     assert status["qr"] == ""
+
+
+@pytest.mark.parametrize("platform", ["xiaohongshu", "wechat-oa"])
+def test_window_login_serializes_whoami_and_reuses_existing_runner(tmp_path, monkeypatch, platform):
+    monkeypatch.setattr(web, "LOGIN_DIR", tmp_path)
+    monkeypatch.setattr(web, "LOGIN_PROCESSES", {})
+    monkeypatch.setattr(web, "_LOGIN_START_LOCKS", {})
+    monkeypatch.setattr(web, "_WHOAMI_CACHE", {})
+    monkeypatch.setattr(web, "_WHOAMI_FAILURES", {})
+    launch = Mock(return_value=SimpleNamespace(poll=lambda: None))
+    monkeypatch.setattr(web.subprocess, "Popen", launch)
+    start = web.api_mp_login_start if platform == "wechat-oa" else web.api_login_start
+    status = web.api_mp_login_status if platform == "wechat-oa" else web.api_login_status
+
+    async def exercise():
+        checking = asyncio.Event()
+        release = asyncio.Event()
+
+        async def check(*args):
+            checking.set()
+            await release.wait()
+            return {"loggedIn": False}
+
+        monkeypatch.setattr(web, "_check_account_whoami", check)
+        identity = asyncio.create_task(web._check_window_whoami(platform, False))
+        await checking.wait()
+        opening = asyncio.create_task(start(platform))
+        await asyncio.sleep(0)
+        launch.assert_not_called()
+        release.set()
+        await identity
+        assert (await opening)["state"] == "starting"
+        key = web._WINDOW_LOGIN_KEYS[platform]
+        (tmp_path / f"{key}.png").write_bytes(b"legacy QR")
+        web._write_login_marker(key, "window_login", "在官方窗口登录")
+        assert (await start(platform)) == (await status(platform))
+        assert (await status(platform))["qr"] == ""
+        launch.assert_called_once()
+        with pytest.raises(web.HTTPException) as error:
+            await web._check_window_whoami(platform, True)
+        assert error.value.status_code == 409
+
+    asyncio.run(exercise())

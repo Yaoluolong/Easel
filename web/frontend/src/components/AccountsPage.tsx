@@ -4,7 +4,7 @@ import {
   accountWhoami, logoutAccount, submitLoginSms,
   saveCredentials, getCredentials, startMpLogin, mpLoginStatus,
 } from '../lib/api';
-import type { AccountItem, AccountWhoami } from '../lib/api';
+import type { AccountItem, AccountWhoami, LoginStart } from '../lib/api';
 import { getWhoamiCache, setWhoamiCache, verifyStale } from '../lib/whoami';
 import { IconRefresh } from './icons';
 
@@ -18,14 +18,15 @@ type QRState = {
 };
 
 const HEYBOX = 'heybox';
-type HeyboxStatus = { state: string; message: string };
+type WindowLoginStatus = { state: string; message: string };
 
-function heyboxLoginActive(state?: string) {
+function windowLoginActive(state?: string) {
   return state === 'launching' || state === 'starting' || state === 'window_login' ||
     state === 'success' || state === 'verifying';
 }
 
 const STATE_LABEL: Record<string, string> = {
+  launching: '启动中…',
   starting: '启动中…',
   qr_ready: '请扫码',
   scanned: '扫码成功',
@@ -49,13 +50,129 @@ function Avatar({ url, name }: { url?: string; name: string }) {
   return <div className="account-avatar account-avatar-fallback">{initial}</div>;
 }
 
+const XHS = 'xiaohongshu';
+const WECHAT = 'wechat-oa';
+const pendingWindowStarts = new Map<string, Promise<LoginStart>>();
+
+function startOfficialWindow(platform: string) {
+  const pending = pendingWindowStarts.get(platform);
+  if (pending) return pending;
+  const request = (platform === WECHAT ? startMpLogin(platform) : startLogin(platform))
+    .finally(() => { pendingWindowStarts.delete(platform); });
+  pendingWindowStarts.set(platform, request);
+  return request;
+}
+
+function useWindowLogin(
+  platform: string,
+  name: string,
+  aliveRef: { current: boolean },
+  invalidateIdentity: (platform: string) => void,
+  runWhoami: (platform: string) => Promise<AccountWhoami | undefined>,
+) {
+  const [status, setStatus] = useState<WindowLoginStatus | null>(null);
+  const starting = useRef(false);
+  const flow = useRef(false);
+  const attemptId = useRef(0);
+
+  const start = useCallback(async () => {
+    if (flow.current) return;
+    attemptId.current += 1;
+    starting.current = true;
+    flow.current = true;
+    invalidateIdentity(platform);
+    setStatus({ state: 'launching', message: `正在打开${name}官方窗口…` });
+    try {
+      const result = await startOfficialWindow(platform);
+      if (!aliveRef.current) return;
+      const state = result.state || 'starting';
+      flow.current = windowLoginActive(state);
+      setStatus({ state, message: result.message || `正在打开${name}官方窗口…` });
+    } catch (error) {
+      flow.current = false;
+      if (aliveRef.current) setStatus({
+        state: 'error', message: error instanceof Error ? error.message : `启动${name}登录失败`,
+      });
+    } finally {
+      starting.current = false;
+    }
+  }, [aliveRef, invalidateIdentity, name, platform]);
+
+  const state = status?.state;
+  useEffect(() => {
+    if (state === 'launching' || state === 'verifying') return;
+    let disposed = false;
+    let pending = false;
+    let failures = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = async () => {
+      if (disposed || pending || starting.current) return;
+      clearTimeout(timer);
+      pending = true;
+      const attempt = attemptId.current;
+      const pendingStart = pendingWindowStarts.get(platform);
+      let polling = windowLoginActive(state);
+      try {
+        const result = await (pendingStart ?? (platform === WECHAT ? mpLoginStatus(platform) : loginStatus(platform)));
+        if (disposed || attemptId.current !== attempt) return;
+        failures = 0;
+        if (result.state === 'success' && state !== 'verified') {
+          polling = false;
+          flow.current = true;
+          setStatus({ state: 'verifying', message: `正在校验${name}账号…` });
+          invalidateIdentity(platform);
+          const identity = await runWhoami(platform);
+          flow.current = false;
+          if (aliveRef.current) setStatus(identity?.loggedIn && (platform !== HEYBOX || identity.accountId)
+            ? { state: 'verified', message: `${name}账号已验证` }
+            : { state: 'error', message: `未能确认${name}账号身份，请重试登录` });
+        } else if (result.state && result.state !== 'unknown' && result.state !== 'success') {
+          polling = windowLoginActive(result.state);
+          flow.current = polling;
+          if (polling && !windowLoginActive(state)) invalidateIdentity(platform);
+          setStatus({ state: result.state, message: result.message || '' });
+        } else if (polling) {
+          polling = false;
+          flow.current = false;
+          setStatus({ state: 'error', message: `${name}登录已中断，请重试` });
+        }
+      } catch (error) {
+        if (!disposed && attemptId.current === attempt && (pendingStart || (polling && ++failures >= 5))) {
+          polling = false;
+          flow.current = false;
+          setStatus({
+            state: 'error',
+            message: pendingStart && error instanceof Error ? error.message : `无法读取${name}登录状态，请检查连接后重试`,
+          });
+        }
+      } finally {
+        pending = false;
+        if (!disposed && attemptId.current === attempt && polling) timer = setTimeout(refresh, 1000);
+      }
+    };
+    const onFocus = () => {
+      if (document.visibilityState === 'visible') void refresh();
+    };
+    if (state !== 'verified' && state !== 'error' && state !== 'expired') {
+      void refresh();
+    }
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, [aliveRef, invalidateIdentity, name, platform, state, runWhoami]);
+
+  return { status, start, flow, reset: setStatus };
+}
+
 export default function AccountsPage() {
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [err, setErr] = useState('');
-  const [heyboxStatus, setHeyboxStatus] = useState<HeyboxStatus | null>(null);
-  const heyboxStarting = useRef(false);
-  const heyboxFlow = useRef(false);
-  const heyboxAttempt = useRef(0);
+  const [whoamiErrors, setWhoamiErrors] = useState<Record<string, string>>({});
   const [qr, setQr] = useState<QRState | null>(null);
   const [qrNonce, setQrNonce] = useState(0);   // 每次登录 +1，稳定缓存 key，避免每次轮询 img 闪烁
   const [terminalMsg, setTerminalMsg] = useState('');
@@ -84,10 +201,11 @@ export default function AccountsPage() {
   }, []);
 
   // 真校验某平台登录态 + 拉昵称/头像（后端起浏览器，数秒）；手动「校验账号」或登录成功后调
-  const runWhoami = useCallback((platform: string) => {
+  const runWhoami = useCallback((platform: string): Promise<AccountWhoami | undefined> => {
     const sequence = (whoamiRequests.current[platform] || 0) + 1;
     whoamiRequests.current[platform] = sequence;
     setWhoami((w) => ({ ...w, [platform]: 'loading' }));
+    setWhoamiErrors((errors) => ({ ...errors, [platform]: '' }));
     return accountWhoami(platform, true)
       .then((r) => {
         if (aliveRef.current && whoamiRequests.current[platform] === sequence) {
@@ -98,8 +216,12 @@ export default function AccountsPage() {
           return r;
         }
       })
-      .catch(() => {
+      .catch((error) => {
         if (aliveRef.current && whoamiRequests.current[platform] === sequence) {
+          setWhoamiErrors((errors) => ({
+            ...errors,
+            [platform]: error instanceof Error ? error.message : '账号校验失败，请重试',
+          }));
           setWhoami((previous) => {
             const updated = { ...previous };
             const cached = getWhoamiCache()[platform];
@@ -108,100 +230,29 @@ export default function AccountsPage() {
             return updated;
           });
         }
+        return undefined;
       });
   }, []);
 
-  const handleHeyboxLogin = useCallback(async () => {
-    if (heyboxFlow.current) return;
-    heyboxAttempt.current += 1;
-    heyboxStarting.current = true;
-    heyboxFlow.current = true;
-    whoamiRequests.current[HEYBOX] = (whoamiRequests.current[HEYBOX] || 0) + 1;
-    setWhoamiCache(HEYBOX, null);
+  const invalidateIdentity = useCallback((platform: string) => {
+    setWhoamiErrors((errors) => ({ ...errors, [platform]: '' }));
+    whoamiRequests.current[platform] = (whoamiRequests.current[platform] || 0) + 1;
+    setWhoamiCache(platform, null);
     setWhoami((previous) => {
       const updated = { ...previous };
-      delete updated[HEYBOX];
+      delete updated[platform];
       return updated;
     });
-    setHeyboxStatus({ state: 'launching', message: '正在打开小黑盒官方窗口…' });
-    try {
-      const result = await startLogin(HEYBOX);
-      if (!aliveRef.current) return;
-      const state = result.state || 'starting';
-      heyboxFlow.current = heyboxLoginActive(state);
-      setHeyboxStatus({ state, message: result.message || '正在打开小黑盒官方窗口…' });
-    } catch (error) {
-      heyboxFlow.current = false;
-      if (aliveRef.current) setHeyboxStatus({
-        state: 'error', message: error instanceof Error ? error.message : '启动小黑盒登录失败',
-      });
-    } finally {
-      heyboxStarting.current = false;
-    }
   }, []);
 
-  const heyboxState = heyboxStatus?.state;
-  useEffect(() => {
-    if (heyboxState === 'launching' || heyboxState === 'verifying') return;
-    let disposed = false;
-    let pending = false;
-    let failures = 0;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const refresh = async () => {
-      if (disposed || pending || heyboxStarting.current) return;
-      clearTimeout(timer);
-      pending = true;
-      const attempt = heyboxAttempt.current;
-      let polling = heyboxLoginActive(heyboxState);
-      try {
-        const result = await loginStatus(HEYBOX);
-        if (disposed || heyboxAttempt.current !== attempt) return;
-        failures = 0;
-        if (result.state === 'success' && heyboxState !== 'verified') {
-          polling = false;
-          heyboxFlow.current = true;
-          setHeyboxStatus({ state: 'verifying', message: '正在校验小黑盒账号…' });
-          setWhoamiCache(HEYBOX, null);
-          const identity = await runWhoami(HEYBOX);
-          heyboxFlow.current = false;
-          if (aliveRef.current) setHeyboxStatus(identity?.loggedIn && identity.accountId
-            ? { state: 'verified', message: '小黑盒账号已验证' }
-            : { state: 'error', message: '未能确认小黑盒账号身份，请重试登录' });
-        } else if (result.state !== 'unknown' && result.state !== 'success') {
-          polling = heyboxLoginActive(result.state);
-          heyboxFlow.current = polling;
-          setHeyboxStatus({ state: result.state, message: result.message });
-        } else if (polling) {
-          polling = false;
-          heyboxFlow.current = false;
-          setHeyboxStatus({ state: 'error', message: '小黑盒登录已中断，请重试' });
-        }
-      } catch {
-        if (!disposed && heyboxAttempt.current === attempt && polling && ++failures >= 5) {
-          polling = false;
-          heyboxFlow.current = false;
-          setHeyboxStatus({ state: 'error', message: '无法读取小黑盒登录状态，请检查连接后重试' });
-        }
-      } finally {
-        pending = false;
-        if (!disposed && heyboxAttempt.current === attempt && polling) timer = setTimeout(refresh, 1000);
-      }
-    };
-    const onFocus = () => {
-      if (document.visibilityState === 'visible') void refresh();
-    };
-    if (heyboxState !== 'verified' && heyboxState !== 'error' && heyboxState !== 'expired') {
-      void refresh();
-    }
-    window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onFocus);
-    return () => {
-      disposed = true;
-      clearTimeout(timer);
-      window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onFocus);
-    };
-  }, [heyboxState, runWhoami]);
+  const heybox = useWindowLogin(HEYBOX, '小黑盒', aliveRef, invalidateIdentity, runWhoami);
+  const xhs = useWindowLogin(XHS, '小红书', aliveRef, invalidateIdentity, runWhoami);
+  const wechat = useWindowLogin(WECHAT, '微信公众号', aliveRef, invalidateIdentity, runWhoami);
+  const windowLoginBusy = useCallback((platform: string) => (
+    (platform === HEYBOX && heybox.flow.current) ||
+    (platform === XHS && xhs.flow.current) ||
+    (platform === WECHAT && wechat.flow.current)
+  ), [heybox.flow, xhs.flow, wechat.flow]);
 
   // 打开页面：拉「快」状态（读 status.json，不起浏览器），随后后台自愈——对缓存缺失/过期的
   // 浏览器平台逐个真校验（whoami），结果到了刷新 UI，并令陈旧的假阴性缓存被真值覆盖。
@@ -212,11 +263,11 @@ export default function AccountsPage() {
         if (!aliveRef.current) return;
         setAccounts(list);
         const targets = list
-          .filter((a) => a.supported && a.backend !== 'biliup' && (a.platform !== HEYBOX || !heyboxFlow.current))
+          .filter((a) => a.supported && a.backend !== 'biliup' && !windowLoginBusy(a.platform))
           .map((a) => a.platform);
         for (const account of list) {
           const cached = getWhoamiCache()[account.platform];
-          if (account.platform !== HEYBOX && cached && cached.loggedIn !== account.loggedIn) {
+          if (!windowLoginBusy(account.platform) && account.platform !== HEYBOX && cached && cached.loggedIn !== account.loggedIn) {
             setWhoamiCache(account.platform, null);
             setWhoami((previous) => {
               const updated = { ...previous };
@@ -228,7 +279,7 @@ export default function AccountsPage() {
         verifyStale(targets, {
           alive: () => aliveRef.current,
           onUpdate: (platform, r) => {
-            if (platform === HEYBOX && heyboxFlow.current) return;
+            if (windowLoginBusy(platform)) return;
             setWhoami((w) => ({ ...w, [platform]: r }));
             setAccounts((current) => current.map((account) =>
               account.platform === platform ? { ...account, loggedIn: r.loggedIn } : account));
@@ -236,7 +287,7 @@ export default function AccountsPage() {
         });
       })
       .catch(() => setErr('加载账号状态失败'));
-  }, []);
+  }, [windowLoginBusy]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -395,82 +446,18 @@ export default function AccountsPage() {
     }
   }, [stopPoll, runWhoami, openCred]);
 
-  // 公众号后台扫码登录（数据中心取数用，独立于 AppID 凭证）
-  const handleMpLogin = useCallback(async (a: AccountItem) => {
-    const sequence = ++qrRequest.current;
-    stopPoll();
-    setErr('');
-    setBusy(a.platform + ':mp');
-    setSmsCode(''); setSmsErr('');
-    setQrNonce((n) => n + 1);
-    setQr({ platform: a.platform, name: a.name + ' · 后台取数', state: 'starting',
-            message: '正在启动浏览器并准备二维码…', qr: '' });
-    try {
-      const res = await startMpLogin(a.platform);
-      if (!aliveRef.current || qrRequest.current !== sequence) return;
-      setQr({ platform: a.platform, name: a.name + ' · 后台取数', state: res.state || 'starting',
-              message: res.message || '', qr: res.qr || '', qrTs: res.qrTs });
-      stopPoll();
-      let polling = false;
-      let finished = false;
-      let failures = 0;
-      const startedAt = Date.now();
-      pollRef.current = setInterval(async () => {
-        if (!aliveRef.current || qrRequest.current !== sequence || polling || finished) return;
-        if (Date.now() - startedAt > 360000) {
-          finished = true;
-          stopPoll();
-          setQr((previous) => previous && ({ ...previous, state: 'expired',
-            message: '登录等待超时，请关闭后重新登录', qr: '' }));
-          return;
-        }
-        polling = true;
-        try {
-          const s = await mpLoginStatus(a.platform);
-          if (!aliveRef.current || qrRequest.current !== sequence) return;
-          failures = 0;
-          setQr((prev) => prev && ({ ...prev, state: s.state, message: s.message, qr: s.qr, qrTs: s.qrTs }));
-          if (['success', 'expired', 'error'].includes(s.state)) {
-            finished = true;
-            stopPoll();
-            if (s.state === 'success') {
-              // 像快手一样“内存态立即翻”：wechat-oa 的 effLoggedIn 只看 a.loggedIn，这里直接把它乐观置 true，
-              // 卡片瞬间变「已登录」，不必等 load() 那趟网络往返（后面 load() 再对账兜底）。
-              setAccounts((list) => list.map((x) => x.platform === a.platform ? { ...x, loggedIn: true } : x));
-              setWhoami((w) => { const n = { ...w }; delete n[a.platform]; return n; });
-              setWhoamiCache(a.platform, null);
-              runWhoami(a.platform);
-              load();
-            }
-          }
-        } catch {
-          if (!aliveRef.current || qrRequest.current !== sequence) return;
-          failures += 1;
-          if (failures >= 5) {
-            finished = true;
-            stopPoll();
-            setQr((previous) => previous && ({ ...previous, state: 'error',
-              message: '登录状态连接中断，请检查网络后重新登录', qr: '' }));
-          }
-        } finally {
-          polling = false;
-        }
-      }, 1000);
-    } catch (e) {
-      if (!aliveRef.current || qrRequest.current !== sequence) return;
-      const message = e instanceof Error ? e.message : '启动后台登录失败';
-      setQr((previous) => previous && ({ ...previous, state: 'error', message, qr: '' }));
-    } finally {
-      if (aliveRef.current && qrRequest.current === sequence) setBusy('');
-    }
-  }, [stopPoll, runWhoami, load]);
-
+  const { reset: resetHeybox } = heybox;
+  const { reset: resetXhs } = xhs;
+  const { reset: resetWechat } = wechat;
   const handleLogout = useCallback(async (a: AccountItem) => {
     if (!window.confirm(`确定退出「${a.name}」的登录？登录态将被清除，下次发布需重新扫码。`)) return;
     setLogoutBusy(a.platform);
     try {
       await logoutAccount(a.platform);
-      if (a.platform === HEYBOX) setHeyboxStatus(null);
+      setWhoamiErrors((errors) => ({ ...errors, [a.platform]: '' }));
+      if (a.platform === HEYBOX) resetHeybox(null);
+      if (a.platform === XHS) resetXhs(null);
+      if (a.platform === WECHAT) resetWechat(null);
       // 内存态立即翻未登录（同登录路径），不等 load() 回来
       setAccounts((list) => list.map((x) => x.platform === a.platform ? { ...x, loggedIn: false } : x));
       setWhoami((w) => { const n = { ...w }; delete n[a.platform]; return n; });
@@ -481,7 +468,7 @@ export default function AccountsPage() {
     } finally {
       setLogoutBusy('');
     }
-  }, [load]);
+  }, [load, resetHeybox, resetXhs, resetWechat]);
 
   // 卡片真实登录态：whoami 权威（已返回则以它为准，自愈假阳性），否则用后端 last-known。
   const effLoggedIn = (a: AccountItem): boolean => {
@@ -517,9 +504,12 @@ export default function AccountsPage() {
         {accounts.map((a) => {
           const w = whoami[a.platform];
           const info = w && w !== 'loading' ? w : null;
-          const isHeybox = a.platform === HEYBOX;
-          const windowActive = isHeybox && heyboxLoginActive(heyboxState);
-          const windowFailed = isHeybox && (heyboxState === 'error' || heyboxState === 'expired');
+          const windowLogin = a.platform === HEYBOX ? heybox : a.platform === XHS ? xhs :
+            a.platform === WECHAT ? wechat : undefined;
+          const windowState = windowLogin?.status?.state;
+          const verificationError = whoamiErrors[a.platform];
+          const windowActive = windowLoginActive(windowState);
+          const windowFailed = windowState === 'error' || windowState === 'expired';
           const logged = effLoggedIn(a) && !windowActive && !windowFailed;
           return (
             <div key={a.platform} className="card account-card" style={{ opacity: a.supported ? 1 : 0.6 }}>
@@ -539,16 +529,16 @@ export default function AccountsPage() {
                 <div className="account-card-note">{a.note ? a.note : `后端：${a.name}`}</div>
               )}
 
-              {isHeybox && (
+              {windowLogin && (
                 <div role="status" className="account-card-note" style={{
-                  minHeight: 0, overflowWrap: 'anywhere', color: windowFailed ? 'var(--red)' : undefined,
-                }}>{heyboxState !== 'verified' || logged ? heyboxStatus?.message : ''}</div>
+                  minHeight: 0, overflowWrap: 'anywhere', color: windowFailed || verificationError ? 'var(--red)' : undefined,
+                }}>{verificationError || (windowState !== 'verified' || logged ? windowLogin.status?.message : '')}</div>
               )}
               <div className="account-card-actions">
                 {logged ? (
                   <>
                     <button className="btn btn-sm" style={{ flex: 1 }}
-                      disabled={busy === a.platform || busy === a.platform + ':mp' || w === 'loading'}
+                      disabled={busy === a.platform || w === 'loading'}
                       onClick={() => runWhoami(a.platform)}>
                       {w === 'loading' ? '校验中…' : '校验账号'}
                     </button>
@@ -559,17 +549,24 @@ export default function AccountsPage() {
                     </button>
                   </>
                 ) : (
-                  // 公众号与其它平台统一：都走扫码登录（公众号扫的是后台会话，用于发布+数据）
                   <button
                     className={`btn btn-block ${a.supported ? 'btn-primary' : ''}`}
                     type="button"
-                    disabled={!a.supported || windowActive || busy === a.platform || busy === a.platform + ':mp'}
-                    onClick={() => (isHeybox ? handleHeyboxLogin() : a.backend === 'wechat-oa' ? handleMpLogin(a) : handleLogin(a))}>
-                    {windowFailed ? '重试登录' : windowActive ? (heyboxState === 'success' ? STATE_LABEL.verifying : STATE_LABEL[heyboxState || ''] || '启动中…')
-                      : (busy === a.platform || busy === a.platform + ':mp') ? '启动中…' : '登录'}
+                    disabled={!a.supported || windowActive || busy === a.platform}
+                    onClick={() => windowLogin ? windowLogin.start() : handleLogin(a)}>
+                    {windowFailed ? '重试登录' : windowActive ? (windowState === 'success' ? STATE_LABEL.verifying : STATE_LABEL[windowState || ''] || '启动中…')
+                      : busy === a.platform ? '启动中…' : '登录'}
                   </button>
                 )}
               </div>
+              {a.platform === WECHAT && (
+                <div className="account-card-actions">
+                  {logged && (
+                    <button type="button" className="btn btn-sm btn-ghost" onClick={wechat.start}>登录后台</button>
+                  )}
+                  <button type="button" className="btn btn-sm btn-ghost" onClick={() => openCred(a)}>配置 AppID</button>
+                </div>
+              )}
             </div>
           );
         })}

@@ -10,13 +10,13 @@ const source = readFileSync(new URL('../../web/frontend/src/components/AccountsP
 const parsed = ts.createSourceFile('AccountsPage.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const component = parsed.statements.find(node =>
   ts.isFunctionDeclaration(node) && node.name?.text === 'AccountsPage');
-const names = ['closeQr', 'handleLogin', 'handleMpLogin'];
+const names = ['closeQr', 'handleLogin'];
 const statements = component.body.statements.filter(node =>
   ts.isVariableStatement(node) && node.declarationList.declarations.some(declaration =>
     names.includes(declaration.name.getText(parsed))));
 assert.equal(statements.length, names.length);
 const { outputText } = ts.transpileModule(
-  statements.map(node => node.getText(parsed)).join('\n') + '\n({ closeQr, handleLogin, handleMpLogin });',
+  statements.map(node => node.getText(parsed)).join('\n') + '\n({ closeQr, handleLogin });',
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } });
 
 test('a failed old avatar does not prevent a newly verified avatar from rendering', () => {
@@ -57,6 +57,7 @@ test('manual account verification updates the card and identity from the same re
     whoamiRequests: { current: {} },
     aliveRef: { current: true },
     setWhoami: callback => { identity = callback(identity); },
+    setWhoamiErrors: () => {},
     setAccounts: callback => { accounts = callback(accounts); },
     setWhoamiCache: () => {},
     accountWhoami: async (platform, force) => {
@@ -86,6 +87,7 @@ test('failed account verification preserves the last verified nickname and avata
     whoamiRequests: { current: {} },
     aliveRef: { current: true },
     setWhoami: callback => { identity = callback(identity); },
+    setWhoamiErrors: () => {},
     getWhoamiCache: () => ({ 'weixin-channels': cached }),
     setAccounts: () => assert.fail('unknown identity cannot update login state'),
     setWhoamiCache: () => assert.fail('unknown identity cannot be cached'),
@@ -121,8 +123,8 @@ function setup() {
     setWhoamiCache: () => {}, openCred: () => { state.credentials = true; },
     load: () => {}, runWhoami: platform => state.verifies.push(platform),
     stopPoll: () => { pollRef.current = null; },
-    startLogin: start, startMpLogin: start,
-    loginStatus: () => statusRequest(), mpLoginStatus: () => statusRequest(),
+    startLogin: start,
+    loginStatus: () => statusRequest(),
     setInterval: (callback, delay) => {
       const interval = { callback, delay };
       state.intervals.push(interval);
@@ -133,7 +135,8 @@ function setup() {
     setStatusRequest: callback => { statusRequest = callback; } };
 }
 
-for (const handler of ['handleLogin', 'handleMpLogin']) {
+{
+  const handler = 'handleLogin';
   test(`${handler} serializes polling and never overwrites terminal success`, async () => {
     const view = setup();
     const operation = view.handlers[handler]({ platform: 'weixin-channels', name: '视频号', supported: true });
@@ -171,7 +174,7 @@ for (const handler of ['handleLogin', 'handleMpLogin']) {
 
   test(`${handler} opens the login modal before its start request resolves`, async () => {
     const view = setup();
-    const operation = view.handlers[handler]({ platform: 'xiaohongshu', name: '小红书', supported: true });
+    const operation = view.handlers[handler]({ platform: 'weixin-channels', name: '视频号', supported: true });
     assert.equal(view.state.qr.state, 'starting');
     assert.equal(view.state.qr.qr, '');
     assert.equal(view.pending.length, 1);
@@ -185,7 +188,7 @@ for (const handler of ['handleLogin', 'handleMpLogin']) {
 
   test(`${handler} keeps a closed modal closed when its start response arrives`, async () => {
     const view = setup();
-    const operation = view.handlers[handler]({ platform: 'xiaohongshu', name: '小红书', supported: true });
+    const operation = view.handlers[handler]({ platform: 'weixin-channels', name: '视频号', supported: true });
     view.handlers.closeQr();
     view.pending[0].resolve({ mode: 'qr', state: 'qr_ready', qr: 'old.png' });
     await operation;
@@ -196,7 +199,7 @@ for (const handler of ['handleLogin', 'handleMpLogin']) {
 
   test(`${handler} shows startup failures inside the open modal`, async () => {
     const view = setup();
-    const operation = view.handlers[handler]({ platform: 'xiaohongshu', name: '小红书', supported: true });
+    const operation = view.handlers[handler]({ platform: 'weixin-channels', name: '视频号', supported: true });
     view.pending[0].reject(new Error('启动失败'));
     await operation;
     assert.equal(view.state.qr.state, 'error');
@@ -206,7 +209,7 @@ for (const handler of ['handleLogin', 'handleMpLogin']) {
 
   test(`${handler} discards polling responses from a previous login`, async () => {
     const view = setup();
-    const account = { platform: 'xiaohongshu', name: '小红书', supported: true };
+    const account = { platform: 'weixin-channels', name: '视频号', supported: true };
     const first = view.handlers[handler](account);
     view.pending[0].resolve({ mode: 'qr', state: 'starting' });
     await first;
@@ -274,7 +277,8 @@ test('the rendered Heybox button starts only the official window flow and verifi
     'react/jsx-runtime': { jsx: element, jsxs: element },
     '../lib/api': {
       fetchAccounts: async () => [account],
-      loginStatus: async () => status,
+      loginStatus: async platform => platform === 'heybox' ? status : { state: 'unknown' },
+      mpLoginStatus: async () => ({ state: 'unknown' }),
       startLogin: platform => {
         assert.equal(platform, 'heybox');
         attempts += 1;

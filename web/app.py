@@ -52,6 +52,7 @@ from easel.persona import (load_profile_text, persona_prefix, chat_turn_message,
 from easel.timeouts import TIMEOUT_CHAT, TIMEOUT_DIRECT, TIMEOUT_PRODUCE
 from easel.manual_publish import build_package, publishing_mode
 from easel import heybox_publish
+from skills.shared.scripts.browser_runtime import INSTALL_BROWSER_MESSAGE
 from easel.direct_api import (DirectAPIError, SYSTEM_PROMPT, api_config, api_mode,
                               history_path, read_settings, stream_chat)
 from easel.chat_runs import DirectChatRun, durable_call
@@ -4867,6 +4868,15 @@ def _account_logged_in(platform: str, cfg: dict) -> bool:
     return False
 
 
+# These runners leave authentication entirely in the official browser window.
+_WINDOW_LOGIN_NAMES = {
+    'heybox': '小黑盒',
+    'xiaohongshu': '小红书',
+    'wechat-oa-mp': '微信公众号',
+}
+_WINDOW_LOGIN_KEYS = {'heybox': 'heybox', 'xiaohongshu': 'xiaohongshu', 'wechat-oa': 'wechat-oa-mp'}
+
+
 def _login_status(platform: str) -> dict:
     """读登录状态文件 + 二维码是否就绪。"""
     st = LOGIN_DIR / f'{platform}.json'
@@ -4875,9 +4885,9 @@ def _login_status(platform: str) -> dict:
         try:
             d = json.loads(st.read_text(encoding="utf-8"))
             data = {'state': d.get('state', 'unknown'), 'message': d.get('message', '')}
-            if (platform == 'heybox' and data['state'] in ('starting', 'window_login')
+            if (platform in _WINDOW_LOGIN_NAMES and data['state'] in ('starting', 'window_login')
                     and time.time() - st.stat().st_mtime > LOGIN_TIMEOUT + 60):
-                data = {'state': 'expired', 'message': '等待小黑盒登录超时，请重试'}
+                data = {'state': 'expired', 'message': f"等待{_WINDOW_LOGIN_NAMES[platform]}登录超时，请重试"}
         except Exception:
             pass
     # A runner that exits before writing its status must become an actionable error,
@@ -4888,7 +4898,7 @@ def _login_status(platform: str) -> dict:
         if code is not None:
             data = {'state': 'error', 'message': f'登录程序异常退出（退出码 {code}），请查看 outputs/_login/{platform}.log'}
     qr = LOGIN_DIR / f'{platform}.png'
-    if data['state'] in ('qr_ready', 'window_login') and qr.is_file():
+    if platform not in _WINDOW_LOGIN_NAMES and data['state'] in ('qr_ready', 'window_login') and qr.is_file():
         data['qr'] = f'_login/{platform}.png'
         try:
             data['qrTs'] = qr.stat().st_mtime_ns // 1_000_000
@@ -4920,32 +4930,33 @@ async def api_login_start(platform: str, restart: bool = False):
         return await _start_login(platform, restart)
 
 
-async def _start_login(platform: str, restart: bool = False):
-    """启动后台登录并立即返回，二维码由前端状态轮询获取。"""
+async def _start_login(platform: str, restart: bool = False, *, mp: bool = False):
+    """启动登录进程并返回初始状态，供前端继续轮询。"""
     cfg = LOGIN_RUNNERS.get(platform)
     if not cfg:
         raise HTTPException(404, '未知平台')
     backend = cfg['backend']
     if backend == 'unsupported':
         raise HTTPException(400, f"{cfg['name']} 暂不可用：{cfg.get('note', '')}")
-    if backend == 'wechat-oa':
-        # 公众号不走扫码：前端应改用凭证表单提交到 /api/accounts/{platform}/credentials。
+    if backend == 'wechat-oa' and not mp:
         return {'mode': 'credentials', 'configured': _wechat_has_credentials(),
                 'message': '微信公众号请填写 AppID / AppSecret'}
-    mode = 'window' if backend == 'heybox' else 'qr'
-    existing = LOGIN_PROCESSES.get(platform)
+    key = 'wechat-oa-mp' if mp else platform
+    window_name = _WINDOW_LOGIN_NAMES.get(key)
+    mode = 'window' if window_name else 'qr'
+    existing = LOGIN_PROCESSES.get(key)
     if existing is not None and existing.poll() is None:
         if not restart or backend == 'heybox':
-            return {'mode': mode, **_login_status(platform)}
+            return {'mode': mode, **_login_status(key)}
         try:
             existing.terminate()
             await asyncio.to_thread(existing.wait, timeout=8)
         except subprocess.TimeoutExpired:
             raise HTTPException(409, '上一次登录仍在退出，请稍后重试') from None
-        LOGIN_PROCESSES.pop(platform, None)
+        LOGIN_PROCESSES.pop(key, None)
     LOGIN_DIR.mkdir(parents=True, exist_ok=True)
-    qr = LOGIN_DIR / f'{platform}.png'
-    status = LOGIN_DIR / f'{platform}.json'
+    qr = LOGIN_DIR / f'{key}.png'
+    status = LOGIN_DIR / f'{key}.json'
     for f in (qr, status):
         try:
             f.unlink()
@@ -4953,7 +4964,12 @@ async def _start_login(platform: str, restart: bool = False):
             pass
     if backend == 'xhs':
         cmd = [sys.executable, str(SHARED_SCRIPTS / 'xhs_publish.py'), 'login', '--no-proxy',
-               '--qr-out', str(qr), '--status-file', str(status), '--timeout', str(LOGIN_TIMEOUT)]
+               '--official-window', '--status-file', str(status), '--timeout', str(LOGIN_TIMEOUT)]
+    elif mp:
+        wx_proxy = os.environ.get("EASEL_PROXY") or os.environ.get("https_proxy") or ""
+        cmd = [sys.executable, str(SHARED_SCRIPTS / 'weixin_mp_stats.py'), 'login',
+               '--official-window', '--proxy', wx_proxy, '--status-file', str(status),
+               '--timeout', str(LOGIN_TIMEOUT)]
     elif backend == 'biliup':
         # B站：TV 端扫码登录 API 生成二维码 + 写 biliup cookie（biliup login 需真终端，前端用不了）
         cmd = [sys.executable, str(SHARED_SCRIPTS / 'bili_login.py'), 'login',
@@ -4988,29 +5004,26 @@ async def _start_login(platform: str, restart: bool = False):
     with _WHOAMI_LOCK:
         _WHOAMI_CACHE.pop(platform, None)
         _WHOAMI_FAILURES.pop(platform, None)
-    log_path = LOGIN_DIR / f'{platform}.log'
-    log_file = log_path.open('a', encoding='utf-8')
+    log_path = LOGIN_DIR / f'{key}.log'
     login_env = _proxy_env()
     login_env['PYTHONIOENCODING'] = 'utf-8'
     login_env['PYTHONUTF8'] = '1'
-    if backend == 'heybox':
-        _write_login_marker(platform, 'starting', '正在打开小黑盒官方窗口…')
+    if window_name:
+        _write_login_marker(key, 'starting', f'正在打开{window_name}官方窗口…')
     try:
-        proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT), env=login_env,
-                                stdout=log_file, stderr=subprocess.STDOUT)
+        with log_path.open('a', encoding='utf-8') as log_file:
+            proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT), env=login_env,
+                                    stdout=log_file, stderr=subprocess.STDOUT)
     except OSError as error:
-        if backend == 'heybox':
-            message = '无法启动小黑盒浏览器进程，请检查本地运行环境'
-            _write_login_marker(platform, 'error', message)
+        if window_name:
+            message = f'无法启动{window_name}浏览器进程，请检查本地运行环境'
+            _write_login_marker(key, 'error', message)
             raise HTTPException(503, message) from error
         raise
-    finally:
-        log_file.close()
-    LOGIN_PROCESSES[platform] = proc
-    s = _login_status(platform)
+    LOGIN_PROCESSES[key] = proc
+    s = _login_status(key)
     if s['state'] == 'unknown':
-        s.update(state='starting', message=('正在打开小黑盒官方窗口…' if mode == 'window'
-                                            else '正在启动浏览器并准备二维码…'))
+        s.update(state='starting', message='正在启动浏览器并准备二维码…')
     return {'mode': mode, **s}
 
 
@@ -5019,14 +5032,14 @@ async def api_login_status(platform: str):
     if platform not in LOGIN_RUNNERS:
         raise HTTPException(404, '未知平台')
     s = _login_status(platform)
-    if platform != 'heybox' and s.get('state') == 'success':
+    if platform not in _WINDOW_LOGIN_NAMES and s.get('state') == 'success':
         # 登录刚成功 → 清掉登录前缓存的「未登录」whoami 结果，令下次 whoami 重新真校验；
         # 否则卡片会因 WHOAMI_TTL(600s) 内的旧 false 持续显示「未登录」（本次视频号问题的根因）。
         # 只清缓存、不改任何登录/检测逻辑。
         with _WHOAMI_LOCK:
             _WHOAMI_CACHE.pop(platform, None)
             _WHOAMI_FAILURES.pop(platform, None)
-    return {'mode': 'window' if platform == 'heybox' else 'qr', **s}
+    return {'mode': 'window' if platform in _WINDOW_LOGIN_NAMES else 'qr', **s}
 
 
 class SmsCodeRequest(BaseModel):
@@ -5097,29 +5110,7 @@ async def api_save_credentials(platform: str, req: WechatCredentials):
 
 
 def _mp_login_status() -> dict:
-    """读公众号后台(mp)登录状态 + 二维码（文件由 weixin_mp_stats.py login 写）。"""
-    st = LOGIN_DIR / "wechat-oa-mp.json"
-    data = {"state": "unknown", "message": ""}
-    if st.is_file():
-        try:
-            d = json.loads(st.read_text(encoding="utf-8"))
-            data = {"state": d.get("state", "unknown"), "message": d.get("message", "")}
-        except Exception:
-            pass
-    proc = LOGIN_PROCESSES.get("wechat-oa-mp")
-    if data["state"] not in ("success", "expired", "error") and proc is not None and proc.poll() is not None:
-        data = {"state": "error", "message": f"登录程序退出（码 {proc.poll()}），见 outputs/_login/wechat-oa-mp.log"}
-    qr = LOGIN_DIR / "wechat-oa-mp.png"
-    if data["state"] in ("qr_ready", "window_login") and qr.is_file():
-        data["qr"] = "_login/wechat-oa-mp.png"
-        try:
-            data["qrTs"] = qr.stat().st_mtime_ns // 1_000_000
-        except OSError:
-            data["qrTs"] = 0
-    else:
-        data["qr"] = ""
-        data["qrTs"] = 0
-    return data
+    return _login_status("wechat-oa-mp")
 
 
 def _stop_mp_login_on_shutdown() -> None:
@@ -5137,36 +5128,13 @@ def _stop_mp_login_on_shutdown() -> None:
 
 @app.post("/api/accounts/{platform}/mp-login")
 async def api_mp_login_start(platform: str):
-    """启动「公众号后台」扫码登录（数据中心取数用，管理员级会话，独立于 AppID 凭证）。
-    默认直连起 Playwright 出二维码；受限网络可设 EASEL_PROXY / https_proxy 走正向代理。"""
+    """打开公众平台后台，保留独立于 AppID 凭证的浏览器会话。"""
     cfg = LOGIN_RUNNERS.get(platform)
     if not cfg or cfg.get("backend") != "wechat-oa":
         raise HTTPException(404, "该平台不使用公众号后台登录")
-    # 重复点击复用正在进行的登录，不能删除其二维码或启动第二个 Chromium。
-    proc = LOGIN_PROCESSES.get("wechat-oa-mp")
-    if proc is not None and proc.poll() is None:
-        return {"mode": "qr", **_mp_login_status()}
-    LOGIN_DIR.mkdir(parents=True, exist_ok=True)
-    for f in (LOGIN_DIR / "wechat-oa-mp.png", LOGIN_DIR / "wechat-oa-mp.json"):
-        try:
-            f.unlink()
-        except OSError:
-            pass
-    wx_proxy = os.environ.get("EASEL_PROXY") or os.environ.get("https_proxy") or ""
-    cmd = [sys.executable, str(SHARED_SCRIPTS / "weixin_mp_stats.py"), "login",
-           "--proxy", wx_proxy, "--qr-out", str(LOGIN_DIR / "wechat-oa-mp.png"),
-           "--status-file", str(LOGIN_DIR / "wechat-oa-mp.json"), "--timeout", "240"]
-    log_file = (LOGIN_DIR / "wechat-oa-mp.log").open("a", encoding="utf-8")
-    env = _proxy_env()
-    env.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
-    proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT), env=env,
-                            stdout=log_file, stderr=subprocess.STDOUT)
-    log_file.close()
-    LOGIN_PROCESSES["wechat-oa-mp"] = proc
-    status = _mp_login_status()
-    if status["state"] == "unknown":
-        status.update(state="starting", message="正在启动浏览器并准备二维码…")
-    return {"mode": "qr", **status}
+    lock = _LOGIN_START_LOCKS.setdefault(platform, asyncio.Lock())
+    async with lock:
+        return await _start_login(platform, mp=True)
 
 
 @app.get("/api/accounts/{platform}/mp-login/status")
@@ -5174,7 +5142,7 @@ async def api_mp_login_status(platform: str):
     cfg = LOGIN_RUNNERS.get(platform)
     if not cfg or cfg.get("backend") != "wechat-oa":
         raise HTTPException(404, "该平台不使用公众号后台登录")
-    return {"mode": "qr", **_mp_login_status()}
+    return {"mode": "window", **_mp_login_status()}
 
 
 @app.get("/api/accounts/{platform}/whoami")
@@ -5183,7 +5151,8 @@ async def api_account_whoami(platform: str, force: bool = False):
         raise HTTPException(404, '未知平台')
     task = _WHOAMI_TASKS.get(platform)
     if task is None or task.done():
-        check = _check_heybox_whoami(force) if platform == 'heybox' else _check_account_whoami(platform, force)
+        check = (_check_window_whoami(platform, force) if platform in _WINDOW_LOGIN_KEYS
+                 else _check_account_whoami(platform, force))
         task = asyncio.create_task(check)
         _WHOAMI_TASKS[platform] = task
         def finish(completed):
@@ -5194,15 +5163,16 @@ async def api_account_whoami(platform: str, force: bool = False):
     return await asyncio.shield(task)
 
 
-async def _check_heybox_whoami(force: bool):
-    # Serialize the initial profile check with login startup. Once launched,
-    # the headed runner owns the profile until it closes and saves the session.
-    lock = _LOGIN_START_LOCKS.setdefault('heybox', asyncio.Lock())
+async def _check_window_whoami(platform: str, force: bool):
+    # Share the startup lock so a background identity check cannot open the
+    # profile alongside its interactive browser.
+    key = _WINDOW_LOGIN_KEYS[platform]
+    lock = _LOGIN_START_LOCKS.setdefault(platform, asyncio.Lock())
     async with lock:
-        process = LOGIN_PROCESSES.get('heybox')
-        if process is not None and process.poll() is None and _login_status('heybox')['state'] != 'success':
-            raise HTTPException(409, '小黑盒登录窗口正在使用会话，请在窗口完成登录')
-        return await _check_account_whoami('heybox', force)
+        process = LOGIN_PROCESSES.get(key)
+        if process is not None and process.poll() is None and _login_status(key)['state'] != 'success':
+            raise HTTPException(409, f'{_WINDOW_LOGIN_NAMES[key]}登录窗口正在使用会话，请在窗口完成登录')
+        return await _check_account_whoami(platform, force)
 
 
 async def _check_account_whoami(platform: str, force: bool = False):
@@ -5296,6 +5266,7 @@ async def _check_account_whoami(platform: str, force: bool = False):
         raise HTTPException(502, detail) from None
     data = {'loggedIn': False, 'name': '', 'avatar': ''}
     confident = False
+    browser_unavailable = False
     for line in reversed((proc.stdout or '').strip().splitlines()):
         line = line.strip()
         if line.startswith('{'):
@@ -5304,6 +5275,7 @@ async def _check_account_whoami(platform: str, force: bool = False):
                 data = {'loggedIn': bool(d.get('loggedIn')), 'name': d.get('name') or '', 'avatar': d.get('avatar') or ''}
                 if backend == 'heybox' and data['loggedIn']:
                     data['accountId'] = d.get('accountId') or ''
+                browser_unavailable = backend in ('xhs', 'wechat-oa') and d.get('errorCode') == 'browser_unavailable'
                 # 有 error 字段 = 校验本身失败（浏览器起不来/网络抖动/崩溃），不是可信的「未登录」结论
                 confident = proc.returncode == 0 and isinstance(d.get('loggedIn'), bool) and not d.get('error')
                 break
@@ -5314,7 +5286,8 @@ async def _check_account_whoami(platform: str, force: bool = False):
             or (current_process is not None and current_process.poll() is None)):
         return {'loggedIn': _account_logged_in(platform, cfg), 'name': '', 'avatar': ''}
     if not confident:
-        detail = '未能确认当前账号身份，请稍后重试校验；原登录状态和账号资料保持不变'
+        detail = (INSTALL_BROWSER_MESSAGE if browser_unavailable
+                  else '未能确认当前账号身份，请稍后重试校验；原登录状态和账号资料保持不变')
         remember_failure(502, detail)
         raise HTTPException(502, detail)
     verified_logged_in = data['loggedIn']

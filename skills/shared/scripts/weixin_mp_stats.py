@@ -28,6 +28,7 @@ else:
     import fcntl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import browser_runtime  # noqa: E402
 import login_qr  # noqa: E402
 import login_state  # noqa: E402
 
@@ -158,7 +159,7 @@ def _launch(p, headed, base, proxy):
     if proxy:
         kw["proxy"] = {"server": proxy}
     try:
-        ctx = p.chromium.launch_persistent_context(str(prof), **kw)
+        ctx = browser_runtime.launch_persistent_context(p.chromium, str(prof), **kw)
     except Exception:
         _unlock_profile(lock)
         raise
@@ -320,6 +321,10 @@ def cmd_login(a):
     try:
         signal.signal(signal.SIGTERM, stop_login)
         return _run_login(a)
+    except browser_runtime.BrowserUnavailable as error:
+        login_state.write_status(a.status_file, "error", str(error))
+        print(error, file=sys.stderr, flush=True)
+        return 1
     except Exception as exc:
         # 异常类型对用户可见；不把可能包含会话令牌的浏览器异常全文写进状态。
         login_state.write_status(a.status_file, "error",
@@ -336,7 +341,12 @@ def _run_login(a):
     qr_out = a.qr_out or str(LOGIN_DIR / "wechat-oa-mp.png")
     login_state.write_status(status, "starting", "启动 mp 后台登录…")
     with sync_playwright() as p:
-        ctx = _launch(p, a.headed, a.profile_base, _proxy(a.proxy, a.no_proxy))
+        window = getattr(a, "official_window", False)
+        ctx = _launch(p, window or a.headed, a.profile_base, _proxy(a.proxy, a.no_proxy))
+        if window:
+            return login_state.wait_in_official_window(
+                ctx, MP_HOME, lambda context: any(_extract_token(page.url) for page in context.pages),
+                status, a.timeout)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         try:
             page.goto(MP_HOME, wait_until="commit", timeout=60000)
@@ -882,6 +892,8 @@ def cmd_whoami(a):
                     out["error"] = "公众号账号页面尚未就绪，请稍后重试"
             finally:
                 ctx.close()
+    except browser_runtime.BrowserUnavailable as error:
+        out.update(error=str(error), errorCode="browser_unavailable")
     except Exception as e:
         out["error"] = str(e)
     print(json.dumps(out, ensure_ascii=False))
@@ -901,6 +913,7 @@ def main():
     lp = sub.add_parser("login"); common(lp)
     lp.add_argument("--qr-out"); lp.add_argument("--status-file")
     lp.add_argument("--timeout", type=int, default=240)
+    lp.add_argument("--official-window", action="store_true", help="在公众号后台官方窗口登录")
     lp.set_defaults(func=cmd_login)
 
     sp = sub.add_parser("stats"); common(sp)

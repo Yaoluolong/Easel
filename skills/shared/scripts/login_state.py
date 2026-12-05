@@ -79,3 +79,42 @@ def read_status(path: str) -> dict:
     except (OSError, json.JSONDecodeError):
         pass
     return {"state": "unknown", "message": "", "qr": "", "ts": 0}
+
+
+def wait_in_official_window(context, url, is_authenticated, status_file, timeout, *, poll_ms=1000):
+    """Leave the official page interactive and report success after the profile is saved."""
+    saved = True
+    try:
+        page = context.pages[0] if context.pages else context.new_page()
+        response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        if response is not None and response.status >= 400:
+            result = ("error", f"官方登录页返回 HTTP {response.status}，请检查网络后重试")
+        else:
+            write_status(status_file, "window_login", "请在官方浏览器窗口完成登录")
+            deadline = time.monotonic() + timeout
+            while True:
+                pages = context.pages
+                if not pages:
+                    result = ("error", "登录窗口已关闭，请重试")
+                    break
+                if is_authenticated(context):
+                    result = ("success", "登录成功")
+                    break
+                if time.monotonic() >= deadline:
+                    result = ("expired", "等待官方窗口登录超时，请重试")
+                    break
+                pages[0].wait_for_timeout(poll_ms)
+    except Exception as error:
+        kind = type(error).__name__
+        message = ("登录窗口已关闭，请重试" if kind == "TargetClosedError"
+                   else f"官方登录页无法使用（{kind}），请检查网络后重试")
+        result = ("error", message)
+    finally:
+        try:
+            context.close()
+        except Exception:
+            saved = False
+    if not saved and result[0] == "success":
+        result = ("error", "浏览器会话保存失败，请重试")
+    write_status(status_file, *result)
+    return 0 if result[0] == "success" else 1
