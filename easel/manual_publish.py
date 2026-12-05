@@ -21,6 +21,7 @@ PLATFORMS = {
     "toutiao": ("今日头条", "https://mp.toutiao.com/profile_v4/graphic/publish"),
     "bilibili": ("B站", "https://member.bilibili.com/"),
     "wechat-oa": ("公众号", "https://mp.weixin.qq.com/"),
+    "heybox": ("小黑盒", "https://www.xiaoheihe.cn/creator"),
 }
 MEDIA_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif",
                     ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".flv", ".ts"}

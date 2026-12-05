@@ -32,6 +32,8 @@ export interface StreamState {
 
 /** 发布中心草稿：持久化到 localStorage，切页/刷新都不丢。 */
 export interface PublishDraft {
+  draftId: string;
+  media: string[];
   title: string;
   body: string;
   platforms: string[];
@@ -53,18 +55,28 @@ function readMigratedLocalValue(key: string, suffix: string): string | null {
   return previous;
 }
 
-const PUBLISH_DEFAULT: PublishDraft = {
+const PUBLISH_DEFAULT: Omit<PublishDraft, 'draftId'> = {
+  media: [],
   title: '', body: '', platforms: ['xiaohongshu', 'douyin'], overrides: {}, tags: '',
 };
 export function loadPublishDraft(): PublishDraft {
+  let stored: Partial<PublishDraft> | undefined;
   try {
     const raw = readMigratedLocalValue(PUBLISH_KEY, 'publish_draft');
-    if (!raw) return { ...PUBLISH_DEFAULT };
-    return { ...PUBLISH_DEFAULT, ...(JSON.parse(raw) as PublishDraft) };
-  } catch {
-    return { ...PUBLISH_DEFAULT };
-  }
+    if (raw) stored = JSON.parse(raw);
+  } catch { /* start with defaults */ }
+  const draftId = typeof stored?.draftId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(stored.draftId)
+    ? stored.draftId : newPublishDraftId();
+  return {
+    ...PUBLISH_DEFAULT, ...stored, draftId,
+    media: Array.isArray(stored?.media) ? stored.media.filter((path) => typeof path === 'string') : [],
+  };
 }
+
+export function newPublishDraftId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? generateId();
+}
+
 export function savePublishDraft(d: PublishDraft): void {
   try { localStorage.setItem(PUBLISH_KEY, JSON.stringify(d)); } catch { /* quota */ }
 }

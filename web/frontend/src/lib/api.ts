@@ -611,6 +611,7 @@ export interface AccountWhoami {
   loggedIn: boolean;
   name: string;
   avatar: string;   // 头像 URL（http）或空
+  accountId?: string; // 小黑盒官方身份 ID，由后端会话核验
 }
 
 /** 真校验某平台登录态 + 拉昵称/头像（后端起 headless 浏览器，数秒）。 */
@@ -660,6 +661,32 @@ export function publishNow(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+  });
+}
+
+export interface HeyboxDraft {
+  draftId: string;
+  title: string;
+  body: string;
+  media: string[];
+  tags: string;
+  persona: string;
+}
+
+export type HeyboxResult =
+  | { state: 'preview_ready'; previewUrl: string; iframe: 'unknown' | 'blocked' | 'supported' }
+  | { state: 'published' | 'pending_review' | 'failed' | 'unknown'; stage: 'preview' | 'publish';
+      retryable: boolean; message?: string; url?: string };
+
+export function previewHeybox(payload: HeyboxDraft & { accountId: string }): Promise<HeyboxResult> {
+  return request('/api/publish/heybox/preview', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+}
+
+export function publishHeybox(payload: HeyboxDraft & { accountId: string; reviewed: true }): Promise<HeyboxResult> {
+  return request('/api/publish/heybox', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   });
 }
 

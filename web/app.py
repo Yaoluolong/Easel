@@ -51,6 +51,7 @@ from easel.persona import (load_profile_text, persona_prefix, chat_turn_message,
                            profile_exists, valid_persona_name, _FILE_ORDER)
 from easel.timeouts import TIMEOUT_CHAT, TIMEOUT_DIRECT, TIMEOUT_PRODUCE
 from easel.manual_publish import build_package, publishing_mode
+from easel import heybox_publish
 from easel.direct_api import (DirectAPIError, SYSTEM_PROMPT, api_config, api_mode,
                               history_path, read_settings, stream_chat)
 from easel.chat_runs import DirectChatRun, durable_call
@@ -367,6 +368,7 @@ LOGIN_RUNNERS: dict[str, dict] = {
     "douyin": {"name": "抖音", "backend": "douyin", "profile": "DouyinProfile"},
     # 今日头条：自带专用 publisher（skill-toutiao-publisher），backend=='toutiao' 在各处分派。
     "toutiao": {"name": "今日头条", "backend": "toutiao", "profile": "ToutiaoProfile"},
+    "heybox": {"name": "小黑盒", "backend": "heybox", "profile": "HeyboxProfile", "login_window": True},
     # 微信公众号：扫码登录后台会话（发布+数据都走它），backend=='wechat-oa' 在各处单独分支处理。
     "wechat-oa": {"name": "微信公众号", "backend": "wechat-oa"},
 }
@@ -4968,6 +4970,9 @@ async def _start_login(platform: str, restart: bool = False):
         cmd = [sys.executable, str(TOUTIAO_SCRIPTS / 'toutiao_publish.py'), 'login',
                '--qr-out', str(qr), '--status-file', str(status),
                '--timeout', str(LOGIN_TIMEOUT), '--headed']
+    elif backend == 'heybox':
+        cmd = [sys.executable, '-m', 'easel.heybox_browser', 'login',
+               '--status-file', str(status), '--timeout', str(LOGIN_TIMEOUT)]
     else:
         cmd = [sys.executable, str(SHARED_SCRIPTS / 'web_publisher.py'), 'login-qr',
                '--platform', cfg['wp'], '--qr-out', str(qr), '--status-file', str(status),
@@ -5247,6 +5252,8 @@ async def _check_account_whoami(platform: str, force: bool = False):
         cmd = [sys.executable, str(SHARED_SCRIPTS / 'douyin_publish.py'), 'whoami', '--no-proxy']
     elif backend == 'toutiao':
         cmd = [sys.executable, str(TOUTIAO_SCRIPTS / 'toutiao_publish.py'), 'whoami']
+    elif backend == 'heybox':
+        cmd = [sys.executable, '-m', 'easel.heybox_browser', 'whoami']
     else:
         cmd = [sys.executable, str(SHARED_SCRIPTS / 'web_publisher.py'), 'whoami',
                '--platform', cfg['wp']]
@@ -5270,6 +5277,8 @@ async def _check_account_whoami(platform: str, force: bool = False):
             try:
                 d = json.loads(line)
                 data = {'loggedIn': bool(d.get('loggedIn')), 'name': d.get('name') or '', 'avatar': d.get('avatar') or ''}
+                if backend == 'heybox' and data['loggedIn']:
+                    data['accountId'] = d.get('accountId') or ''
                 # 有 error 字段 = 校验本身失败（浏览器起不来/网络抖动/崩溃），不是可信的「未登录」结论
                 confident = proc.returncode == 0 and isinstance(d.get('loggedIn'), bool) and not d.get('error')
                 break
@@ -5500,6 +5509,9 @@ class PublishRequest(BaseModel):
     persona: str = ''
     # 存草稿：仅今日头条支持；其他平台收到草稿请求时明确拒绝。
     draft: bool = False
+    accountId: str = Field(default='', max_length=128)
+    draftId: str = Field(default='', max_length=128)
+    reviewed: StrictBool = False
 
 
 class ManualPublishRequest(BaseModel):
@@ -5519,6 +5531,48 @@ def api_publishing_policy():
 def _require_automated_publishing() -> None:
     if publishing_mode(read_settings(ENV_FILE)) != "automated":
         raise HTTPException(403, '当前为人工发布模式，请审核后复制或导出，在平台官方发布页亲自提交')
+
+
+def _heybox_operation(req: PublishRequest, *, publish: bool) -> dict:
+    _require_automated_publishing()
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', req.accountId):
+        raise HTTPException(400, '请选择已授权的小黑盒账号')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', req.draftId):
+        raise HTTPException(400, '缺少本地稿件 ID')
+    if req.draft or (publish and not req.reviewed):
+        raise HTTPException(400, '请显式选择预览，或审核当前版本后提交')
+    if not req.title.strip() or not req.body.strip() or not 1 <= len(req.media) <= 32:
+        raise HTTPException(400, '小黑盒图文需要标题、正文和 1 至 32 张图片')
+    profile = req.persona.strip()
+    if profile and (not valid_persona_name(profile) or not profile_exists(profile)):
+        raise HTTPException(400, '选择的画像不存在或名称非法')
+    images = []
+    for relative in req.media:
+        if Path(relative).is_absolute():
+            raise HTTPException(403, '素材须使用内容库相对路径')
+        path = _safe_output_path(relative)
+        if any(part.startswith(('_', '.')) for part in path.relative_to(OUTPUTS_DIR.resolve()).parts):
+            raise HTTPException(403, '不能使用系统目录或隐藏文件中的素材')
+        if path.suffix.lower() not in IMAGE_EXTS - {'.svg'}:
+            raise HTTPException(400, '小黑盒图文仅支持图片素材')
+        images.append(path)
+    content = heybox_publish.ImageText(req.title, req.body, tuple(images), req.tags)
+    try:
+        result, newly_published = heybox_publish.operate(
+            PUBLISH_DIR / 'heybox.sqlite3', heybox_publish.open_session(),
+            req.accountId, req.draftId, content, publish,
+        )
+    except heybox_publish.PlatformUnavailable as error:
+        raise HTTPException(503, str(error)) from error
+    if newly_published:
+        _record_successful_publish(req.title, req.body, {'name': '小黑盒'}, profile,
+                                   req.tags, '图文', url=result.get('url', ''))
+    return {**result, 'ok': result['state'] in {'preview_ready', 'published'}}
+
+
+@app.post("/api/publish/heybox/preview")
+def api_heybox_preview(req: PublishRequest):
+    return _heybox_operation(req, publish=False)
 
 
 @app.post("/api/manual-publish/{platform}/export")
@@ -5558,14 +5612,14 @@ def _read_publish_status(platform: str) -> dict:
 
 def _record_successful_publish(title: str, body: str, cfg: dict, profile: str = '',
                                tags: str = '', ptype: str = '',
-                               status: str = 'published') -> None:
+                               status: str = 'published', url: str = '') -> None:
     try:
         scripts_dir = str(SHARED_SCRIPTS)
         if scripts_dir not in sys.path:
             sys.path.insert(0, scripts_dir)
         import calendar_ops
         with _schedule_lock():
-            calendar_ops.record_publish(cfg['name'], title, note=body[:200],
+            calendar_ops.record_publish(cfg['name'], title, note=body[:200], url=url,
                                         tags=tags, ptype=ptype,
                                         source='publish-page', profile=profile,
                                         data_path=SCHEDULE_FILE, forward_log=status == 'published',
@@ -5652,6 +5706,8 @@ async def api_publish_sms(platform: str, req: SmsCodeRequest):
 async def api_publish(platform: str, req: PublishRequest):
     """一键发布：分发到对应 publisher 脚本真发（--exec）。二次确认在前端。"""
     _require_automated_publishing()
+    if platform == 'heybox':
+        return await asyncio.to_thread(_heybox_operation, req, publish=True)
     cfg = LOGIN_RUNNERS.get(platform)
     if not cfg:
         raise HTTPException(404, '未知平台')

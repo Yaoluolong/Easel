@@ -1556,3 +1556,20 @@ textarea.field { resize: vertical; min-height: 90px; }
   .trends-page { padding: 22px 16px 40px; min-width: 0; }
   .trends-page .page-head { flex-wrap: wrap; }
 }
+
+.heybox-controls { display: grid; gap: 10px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.heybox-controls > p { margin: 0; }
+.heybox-controls > .btn { justify-self: start; }
+.heybox-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.heybox-result a { display: block; }
+.heybox-preview { display: block; width: 100%; height: clamp(300px, 60vh, 650px); border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.publish-page .pv-card { flex-shrink: 0; }
+.publish-page .media-chip, .publish-page .media-cell { padding: 0; }
+.publish-page .media-chip .media-check { top: auto; bottom: 2px; left: 2px; right: auto; }
+.publish-page :is(button, a, input, textarea, iframe):focus-visible { outline: 2px solid var(--accent-end); outline-offset: -2px; }
+@media (max-width: 900px) {
+  .publish-page { overflow: auto; }
+  .publish-editor, .publish-previews { min-width: 0; flex: none; overflow: visible; padding: 16px; }
+  .publish-editor { box-sizing: border-box; }
+  .publish-page .pv-foot { flex-wrap: wrap; }
+}

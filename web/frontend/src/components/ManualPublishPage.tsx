@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createSchedule, executeSkill, exportManualPackage, fetchOutputs, mediaUrl, runAgent, streamChat } from '../lib/api';
 import type { OutputFile } from '../lib/api';
-import { loadPublishDraft, savePublishDraft } from '../lib/store';
+import { loadPublishDraft, newPublishDraftId, savePublishDraft } from '../lib/store';
 import { renderMarkdown } from '../lib/sanitize';
 import { IconCalendar, IconCheck, IconCopy, IconEdit, IconPublish, IconSkills, IconStop, IconTrash } from './icons';
 
@@ -29,14 +29,15 @@ function today() {
 }
 
 export default function ManualPublishPage({ persona }: { persona: string }) {
-  const initial = useRef(loadPublishDraft()).current;
+  const [initial] = useState(loadPublishDraft);
+  const [draftId, setDraftId] = useState(initial.draftId);
   const [title, setTitle] = useState(initial.title);
   const [body, setBody] = useState(initial.body);
   const [platforms, setPlatforms] = useState<string[]>(initial.platforms);
   const [overrides, setOverrides] = useState<Record<string, string>>(initial.overrides);
   const [tags, setTags] = useState(initial.tags || '');
   const [mediaFiles, setMediaFiles] = useState<OutputFile[]>([]);
-  const [selectedMedia, setSelectedMedia] = useState<string[]>([]);
+  const [selectedMedia, setSelectedMedia] = useState(initial.media);
   const [showPicker, setShowPicker] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [reviewed, setReviewed] = useState<Record<string, string>>({});
@@ -51,7 +52,7 @@ export default function ManualPublishPage({ persona }: { persona: string }) {
   const [saving, setSaving] = useState(false);
   const ctl = useRef<AbortController | null>(null);
 
-  useEffect(() => { savePublishDraft({ title, body, platforms, overrides, tags }); }, [title, body, platforms, overrides, tags]);
+  useEffect(() => { savePublishDraft({ draftId, title, body, platforms, overrides, tags, media: selectedMedia }); }, [draftId, title, body, platforms, overrides, tags, selectedMedia]);
   useEffect(() => () => ctl.current?.abort(), []);
   useEffect(() => {
     fetchOutputs().then((roots) => {
@@ -202,7 +203,7 @@ export default function ManualPublishPage({ persona }: { persona: string }) {
           : <button className="btn btn-sm btn-primary" disabled={empty || !platforms.length} onClick={adapt}><IconSkills size={14} /> AI 排版 / 适配</button>}
         <button className="btn btn-sm" disabled={empty || checking || adapting} onClick={check}><IconCheck size={14} />{checking ? '检查中…' : 'AI 辅助检查'}</button>
         <button className="btn btn-sm" disabled={empty || saving || adapting} onClick={() => addToCalendar(platforms[0] || 'xiaohongshu')}><IconCalendar size={14} /> 存草稿并排期</button>
-        <button className="btn btn-sm btn-ghost" disabled={empty || adapting} onClick={() => { setTitle(''); setBody(''); setTags(''); setOverrides({}); setReviewed({}); setCheckResult(''); }}><IconTrash size={13} /> 清空文案</button>
+        <button className="btn btn-sm btn-ghost" disabled={empty || adapting} onClick={() => { setDraftId(newPublishDraftId()); setTitle(''); setBody(''); setTags(''); setOverrides({}); setReviewed({}); setCheckResult(''); }}><IconTrash size={13} /> 清空文案</button>
       </div>
       <p className="publish-saved-note">文案自动保存到当前浏览器。审核只针对当前版本；修改标题、正文、标签或素材后，需重新审核。AI 检查仅作参考。</p>
       {checkResult && <div className="panel"><div className="panel-title">AI 辅助检查</div><div className="skill-body-md" dangerouslySetInnerHTML={{ __html: renderMarkdown(checkResult) }} /></div>}

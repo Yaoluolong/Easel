@@ -4,7 +4,8 @@ import {
   fetchAccounts, publishNow, publishStatus, submitPublishSms, fetchOutputs, mediaUrl,
 } from '../lib/api';
 import type { AccountItem, OutputFile } from '../lib/api';
-import { loadPublishDraft, savePublishDraft } from '../lib/store';
+import { loadPublishDraft, newPublishDraftId, savePublishDraft } from '../lib/store';
+import HeyboxPublishControls from './HeyboxPublishControls';
 import { renderMarkdown } from '../lib/sanitize';
 import { IconPublish, IconCopy, IconCheck, IconCalendar, IconSkills, IconEdit, IconStop, IconTrash } from './icons';
 
@@ -14,7 +15,7 @@ interface PublishPageProps {
 
 // 平台列表须与后端 LOGIN_RUNNERS 对齐（有登录/发布链路的才列）
 // draft: true = 该平台支持「存草稿」（落后台草稿箱，不公开发布）
-const PLATFORMS: { key: string; label: string; titleLimit?: number; bodyLimit: number; hint: string; draft?: boolean }[] = [
+const PLATFORMS: { key: string; label: string; titleLimit?: number; bodyLimit?: number; hint: string; draft?: boolean }[] = [
   { key: 'xiaohongshu', label: '小红书', titleLimit: 20, bodyLimit: 1000, hint: '标题≤20，正文≤1000，重情绪+话题标签' },
   { key: 'douyin', label: '抖音', titleLimit: 55, bodyLimit: 55, hint: '文案≤55，前几字是钩子' },
   { key: 'kuaishou', label: '快手', titleLimit: 30, bodyLimit: 1000, hint: '视频或图片(图文)，标题≤30，需附媒体' },
@@ -24,6 +25,7 @@ const PLATFORMS: { key: string; label: string; titleLimit?: number; bodyLimit: n
   { key: 'bilibili', label: 'B站', titleLimit: 80, bodyLimit: 2000, hint: '需附视频，标题≤80、简介≤2000，默认投「知识」分区' },
   { key: 'toutiao', label: '今日头条', titleLimit: 30, bodyLimit: 10000, draft: true, hint: '图文长文，标题≤30 字，话题≤5 个；附件图片插进正文，可存草稿' },
   { key: 'wechat-oa', label: '公众号', titleLimit: 64, bodyLimit: 20000, hint: '图文文章，正文用 Markdown，首图作封面，发到草稿箱；需先在账号页「登录公众号后台」扫码' },
+  { key: 'heybox', label: '小黑盒', hint: '图文发布，需先同步并核对官方草稿。' },
   { key: 'twitter-x', label: '推特 X', bodyLimit: 280, hint: '标题与正文合并，最终长度以 X 校验为准；可附 1 图或 1 视频；窗口登录需要运行 Easel 的电脑有图形桌面及外网连接' },
 ];
 const LABEL2KEY = Object.fromEntries(PLATFORMS.map((p) => [p.label, p.key]));
@@ -46,7 +48,8 @@ function parseSections(text: string): Record<string, string> {
 type PubState = { status: 'publishing' | 'ok' | 'fail'; msg: string };
 
 export default function PublishPage({ persona }: PublishPageProps) {
-  const draft0 = loadPublishDraft();
+  const [draft0] = useState(loadPublishDraft);
+  const [draftId, setDraftId] = useState(draft0.draftId);
   const [title, setTitle] = useState(draft0.title);
   const [body, setBody] = useState(draft0.body);
   const [platforms, setPlatforms] = useState<string[]>(draft0.platforms);
@@ -68,7 +71,9 @@ export default function PublishPage({ persona }: PublishPageProps) {
   // 发布相关
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [mediaFiles, setMediaFiles] = useState<OutputFile[]>([]);
-  const [selectedMedia, setSelectedMedia] = useState<string[]>([]);
+  const [selectedMedia, setSelectedMedia] = useState(draft0.media);
+  const [mediaState, setMediaState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [mediaRetry, setMediaRetry] = useState(0);
   const [showPicker, setShowPicker] = useState(false);
   const [pub, setPub] = useState<Record<string, PubState>>({});
   const [publishing, setPublishing] = useState(false);
@@ -79,8 +84,8 @@ export default function PublishPage({ persona }: PublishPageProps) {
 
   // 草稿持久化：任何改动即写 localStorage，切页/刷新回来都在
   useEffect(() => {
-    savePublishDraft({ title, body, platforms, overrides, tags });
-  }, [title, body, platforms, overrides, tags]);
+    savePublishDraft({ draftId, title, body, platforms, overrides, tags, media: selectedMedia });
+  }, [draftId, title, body, platforms, overrides, tags, selectedMedia]);
 
   const cleanupPublishActivity = useCallback(() => {
     // 卸载：中止流 + 停掉所有发布状态轮询（否则在后台空转最长 15 分钟）
@@ -98,6 +103,10 @@ export default function PublishPage({ persona }: PublishPageProps) {
   // 登录态 + 可选媒体列表
   useEffect(() => {
     fetchAccounts().then(setAccounts).catch(() => { /* 忽略 */ });
+  }, []);
+  useEffect(() => {
+    let active = true;
+    setMediaState('loading');
     fetchOutputs().then((roots) => {
       const files: OutputFile[] = [];
       const walk = (n: OutputFile) => {
@@ -106,9 +115,13 @@ export default function PublishPage({ persona }: PublishPageProps) {
       };
       roots.forEach(walk);
       files.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
-      setMediaFiles(files);
-    }).catch(() => { /* 忽略 */ });
-  }, []);
+      if (active) {
+        setMediaFiles(files);
+        setMediaState('ready');
+      }
+    }).catch(() => { if (active) setMediaState('failed'); });
+    return () => { active = false; };
+  }, [mediaRetry]);
 
   const loginOf = (key: string) => accounts.find((a) => a.platform === key)?.loggedIn ?? false;
 
@@ -334,23 +347,23 @@ export default function PublishPage({ persona }: PublishPageProps) {
         <h1 className="page-title"><IconPublish size={21} /> 发布中心</h1>
         <p className="page-subtitle">一次编辑 → AI 一键改写成各平台版本 → 预检 → 附媒体 → 一键真发布。</p>
 
-        <label className="field-label">标题</label>
-        <input className="field" value={title} placeholder="标题（部分平台需要）"
+        <label className="field-label" htmlFor="publish-title">标题</label>
+        <input id="publish-title" className="field" value={title} placeholder="标题（部分平台需要）"
           onChange={(e) => setTitle(e.target.value)} />
-        <label className="field-label">正文（母版）</label>
-        <textarea className="field" style={{ minHeight: 180 }} value={body}
+        <label className="field-label" htmlFor="publish-body">正文（母版）</label>
+        <textarea id="publish-body" className="field" style={{ minHeight: 180 }} value={body}
           placeholder="写下你的内容，右侧按各平台规则实时预览；点「一键适配」让 AI 分平台改写…"
           onChange={(e) => setBody(e.target.value)} />
 
-        <label className="field-label">话题标签 <span style={{ color: 'var(--text-secondary)', fontWeight: 400, fontSize: 12 }}>（逗号分隔，如「AI,职场,干货」；小红书会用 # 联想真正绑定话题）</span></label>
-        <input className="field" value={tags} placeholder="AI,职场,干货"
+        <label className="field-label" htmlFor="publish-tags">话题标签 <span style={{ color: 'var(--text-secondary)', fontWeight: 400, fontSize: 12 }}>（逗号分隔，如「AI,职场,干货」；小红书会用 # 联想真正绑定话题）</span></label>
+        <input id="publish-tags" className="field" value={tags} placeholder="AI,职场,干货"
           onChange={(e) => setTags(e.target.value)} />
 
-        <label className="field-label">发布平台</label>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+        <div className="field-label">发布平台</div>
+        <div role="group" aria-label="发布平台" style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
           {PLATFORMS.map((p) => (
             <button key={p.key} className={`chip ${platforms.includes(p.key) ? 'active' : ''}`}
-              onClick={() => toggle(p.key)}>{p.label}</button>
+              type="button" aria-pressed={platforms.includes(p.key)} onClick={() => toggle(p.key)}>{p.label}</button>
           ))}
         </div>
         {draftCapable.length > 0 && (
@@ -365,29 +378,35 @@ export default function PublishPage({ persona }: PublishPageProps) {
           <span style={{ color: 'var(--text-secondary)', fontWeight: 400, fontSize: 12 }}>（小红书/抖音/快手/微信视频号/B站必需，从内容库选；抖音、视频号、B站须为视频；今日头条选中的图会插进正文）</span>
         </label>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button className="btn btn-sm" onClick={() => setShowPicker((v) => !v)}>
+          <button type="button" className="btn btn-sm" aria-expanded={showPicker} onClick={() => setShowPicker((v) => !v)}>
             <IconSkills size={13} /> {showPicker ? '收起' : '选择媒体'}
           </button>
-          {selectedMedia.map((path) => (
-            <div key={path} className="media-chip" onClick={() => toggleMedia(path)} title="点击移除">
+          {selectedMedia.map((path, index) => (
+            <button type="button" key={path} className="media-chip" onClick={() => toggleMedia(path)}
+              title={path} aria-label={`移除第 ${index + 1} 个附件 ${path}`}>
               {mediaFiles.find((f) => f.path === path)?.kind === 'image'
                 ? <img src={mediaUrl(path)} alt="" /> : <span className="media-vid">🎬</span>}
-              <span className="media-x">×</span>
-            </div>
+              <span className="media-check" aria-hidden="true">{index + 1}</span>
+              <span className="media-x" aria-hidden="true">×</span>
+            </button>
           ))}
         </div>
         {showPicker && (
           <div className="media-grid">
-            {mediaFiles.length === 0 && <div className="dash-empty">内容库暂无图片/视频</div>}
+            {mediaState === 'loading' && <div role="status">正在读取内容库…</div>}
+            {mediaState === 'failed' && <div role="alert">内容库读取失败。
+              <button type="button" className="btn btn-sm" onClick={() => setMediaRetry(value => value + 1)}>重试</button>
+            </div>}
+            {mediaState === 'ready' && mediaFiles.length === 0 && <div className="dash-empty">内容库暂无图片/视频</div>}
             {mediaFiles.slice(0, 40).map((f) => (
-              <div key={f.path}
+              <button type="button" key={f.path} aria-label={f.path} aria-pressed={selectedMedia.includes(f.path)}
                 className={`media-cell ${selectedMedia.includes(f.path) ? 'sel' : ''}`}
                 onClick={() => toggleMedia(f.path)} title={f.path}>
                 {f.kind === 'image'
                   ? <img src={mediaUrl(f.path)} alt={f.name} loading="lazy" />
                   : <span className="media-vid">🎬<br />{f.name.slice(0, 12)}</span>}
-                {selectedMedia.includes(f.path) && <span className="media-check">✓</span>}
-              </div>
+                {selectedMedia.includes(f.path) && <span className="media-check" aria-hidden="true">✓</span>}
+              </button>
             ))}
           </div>
         )}
@@ -411,13 +430,13 @@ export default function PublishPage({ persona }: PublishPageProps) {
             onClick={publishAll}>
             <IconPublish size={14} /> {publishing ? '发布中…' : '一键发布'}
           </button>
-          <button className="btn btn-sm btn-ghost" disabled={empty || adapting}
-            onClick={() => { setTitle(''); setBody(''); setTags(''); setOverrides({}); setCheckResult(''); setPub({}); showToast('已清空'); }}>
+          <button className="btn btn-sm btn-ghost" disabled={(empty && !selectedMedia.length) || adapting}
+            onClick={() => { setDraftId(newPublishDraftId()); setSelectedMedia([]); setTitle(''); setBody(''); setTags(''); setOverrides({}); setCheckResult(''); setPub({}); showToast('已清空'); }}>
             <IconTrash size={13} /> 清空
           </button>
         </div>
         {adapting && <div className="adapt-hint"><span className="live-pulse" />AI 正在逐字改写各平台版本…可随时停止。</div>}
-        <p className="publish-saved-note">草稿已自动保存，切换页面/刷新回来内容都在。一键发布仅对「已登录 + 媒体齐全」的平台生效。</p>
+        <p className="publish-saved-note">草稿保存在 Easel。小黑盒需在渠道卡片内预览并确认发布。</p>
         {checkResult && (
           <div className="panel" style={{ marginTop: 14 }}>
             <div className="panel-title"><IconCheck size={14} /> 发布前预检</div>
@@ -428,16 +447,17 @@ export default function PublishPage({ persona }: PublishPageProps) {
 
       <div className="publish-previews">
         {platforms.length === 0 && <div className="dash-empty">选择至少一个平台查看预览</div>}
-        {PLATFORMS.filter((p) => platforms.includes(p.key)).map((p) => {
+        {PLATFORMS.filter((p) => p.key === 'heybox' || platforms.includes(p.key)).map((p) => {
+          const selected = platforms.includes(p.key);
           const text = effective(p.key);
-          const over = text.length > p.bodyLimit;
+          const over = p.bodyLimit != null && text.length > p.bodyLimit;
           const titleOver = p.titleLimit != null && title.length > p.titleLimit;
           const isEdit = editing === p.key;
           const ps = pub[p.key];
           const publishable = PUBLISHABLE.has(p.key);
           const logged = loginOf(p.key);
           return (
-            <div key={p.key} className={`card pv-card pv-${p.key}`}>
+            <div key={p.key} className={`card pv-card pv-${p.key}`} hidden={!selected}>
               <div className="pv-head">
                 <span className="pv-plat">
                   {p.label}
@@ -446,17 +466,19 @@ export default function PublishPage({ persona }: PublishPageProps) {
                     ? <span className="pv-badge pv-badge-ok">已登录</span>
                     : <span className="pv-badge">未登录</span>)}
                 </span>
-                <span className={`pv-count ${over ? 'over' : ''}`}>{text.length}/{p.bodyLimit}</span>
+                <span className={`pv-count ${over ? 'over' : ''}`}>{text.length}{p.bodyLimit != null && `/${p.bodyLimit}`}</span>
               </div>
               <div className="pv-body">
-                {p.titleLimit != null && (
+                {(p.titleLimit != null || p.key === 'heybox') && (
                   <div className={`pv-title ${titleOver ? 'over' : ''}`}>{title || <span className="pv-ph">标题…</span>}</div>
                 )}
                 {isEdit
-                  ? <textarea className="field" style={{ minHeight: 120 }} value={text} autoFocus
+                  ? <textarea aria-label={`${p.label}正文`} className="field" style={{ minHeight: 120 }} value={text} autoFocus
                       onChange={(e) => setOverrides((o) => ({ ...o, [p.key]: e.target.value }))} />
                   : <div className="pv-text">{text || <span className="pv-ph">正文预览…</span>}{adapting && overrides[p.key] != null && <span className="streaming-cursor" />}</div>}
               </div>
+              {p.key === 'heybox' && <HeyboxPublishControls
+                draft={{ draftId, title, body: text, media: selectedMedia, tags, persona }} adapting={adapting} active={selected} />}
               {ps && (
                 <div className={`pv-pubstate ${ps.status}`}>
                   {ps.status === 'publishing' && <span className="live-pulse" />}
